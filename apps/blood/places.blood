@@ -1,0 +1,173 @@
+/// Where notes were left, the notes put away last, and moves of files that notes have to follow.
+namespace writer
+
+pub struct Place {
+    pub path: str
+    pub at: Pos = Pos {}
+    pub top: u64 = 0
+    pub off: f32 = 0.0
+}
+
+pub struct Memory {
+    /// The latest last.
+    pub places: Vec<Place> = []
+    /// Whole notes, undo included, the latest last.
+    pub parked: Vec<Note> = []
+    /// The places as they are in their file.
+    pub saved: str = ""
+}
+
+const PLACES: u64 = 100
+const PARKED: u64 = 8
+/// Notes put away hold no more text than this together.
+const PARKED_CHARS: u64 = 4_000_000
+/// Added to `off`, which can be a little negative, to write it as a plain number.
+const OFF_BASE: f32 = 1000.0
+
+/// Reads `line column top offset path` lines.
+pub fn places_in(text: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for l in text.lines() {
+        let n: Vec<u64> = []
+        let i: u64 = 0
+        for _ in 0..4 {
+            let e = l.find_from(" ", i) ?? l.len()
+            n.push(std.num.parse_u64(l[i..e]) ?? 0)
+            i = std.num.min(e + 1, l.len())
+        }
+        let p: view str = l[i..]
+        if p.starts_with("/") { out.push(Place { path: p.to_owned(), at: pos(n[0], n[1]), top: n[2], off: n[3].to_f32() - OFF_BASE }) }
+    }
+    out
+}
+
+pub fn places_text(all: Vec<Place>) -> str {
+    let o: str = ""
+    for p in all {
+        if !p.path.contains("\n") { o.push("${p.at.line} ${p.at.col} ${p.top} ${std.num.max(p.off + OFF_BASE, 0.0).to_u64()} ${p.path}\n") }
+    }
+    o
+}
+
+/// Notes where the caret and the view are in note `i`.
+pub fn App.remember(mut a: App, i: u64) {
+    if a.notes[i].path.is_empty() { return }
+    let path = a.notes[i].path.clone()
+    let p = Place { path: path.clone(), at: a.notes[i].ed.head(), top: a.notes[i].ed.top, off: a.notes[i].ed.off }
+    a.memory.places.retain(|x| x.path != path)
+    a.memory.places.push(p)
+    if a.memory.places.len() > PLACES { let _ = a.memory.places.try_remove(0) }
+}
+
+/// Puts the caret and the view of a note just read back where they were.
+fn App.arrive(a: App, mut n: Note) {
+    for p in a.memory.places {
+        if p.path != n.path { continue }
+        n.ed.doc.sels = [Sel.at(n.ed.doc.clamp(p.at))]
+        n.ed.top = std.num.min(p.top, n.ed.doc.lines.len() - 1)
+        n.ed.off = p.off
+    }
+}
+
+/// Keeps a note that was closed or replaced, without its layouts and pictures (see `App.retire`).
+fn App.park(mut a: App, move n: Note) {
+    if n.path.is_empty() || n.conflict || n.ed.doc.rev != n.ed.doc.saved_rev { return }
+    n.ed.kit.pics = []
+    n.ed.kit.arts = Arts {}
+    n.ed.shown = []
+    n.ed.compose = ""
+    for i in 0..n.ed.doc.lines.len() { if n.ed.doc.lines[i].lay is .Some(_) { n.ed.doc.lines[i].lay = .None } }
+    a.memory.parked.push(move n)
+    let chars: u64 = 0
+    for x in a.memory.parked { chars += x.ed.doc.chars }
+    while a.memory.parked.len() > PARKED || (chars > PARKED_CHARS && a.memory.parked.len() > 0) {
+        chars -= a.memory.parked[0].ed.doc.chars
+        let _ = a.memory.parked.try_remove(0)
+    }
+}
+
+/// Takes back the kept note of a file, unless the file changed since.
+fn App.unpark(mut a: App, path: str, file: str, mtime: i64) -> Option<Note> {
+    for i in 0..a.memory.parked.len() {
+        if a.memory.parked[i].path != path && (file.is_empty() || a.memory.parked[i].file != file) { continue }
+        let same = a.memory.parked[i].file == file && a.memory.parked[i].mtime == mtime
+        let n = a.memory.parked.try_remove(i)
+        return if same { n } else { .None }
+    }
+    .None
+}
+
+/// Writes the places beside the settings when they changed.
+fn App.save_places(mut a: App) needs { Native } {
+    for i in 0..a.notes.len() { if i != a.cur { a.remember(i) } }
+    if a.cur < a.notes.len() { a.remember(a.cur) }
+    let t = places_text(a.memory.places)
+    if t == a.memory.saved { return }
+    if Native.save("${a.support}/places", t, 0) > 0 { a.memory.saved = t }
+}
+
+/// `p` after `from`, a file or a folder, became `to`.
+pub fn moved_path(p: str, from: str, to: str) -> str {
+    if p == from { return to.clone() }
+    if from.is_empty() || !p.starts_with("$from/") { return p.clone() }
+    let rest: view str = p[from.len()..]
+    "$to$rest"
+}
+
+fn move_all(mut list: Vec<str>, from: str, to: str) { for i in 0..list.len() { list[i] = moved_path(list[i], from, to) } }
+
+/// Follows a file or folder that is now at `to`, everywhere its path is held.
+pub fn App.moved(mut a: App, from: str, to: str) needs { Native } {
+    for i in 0..a.notes.len() {
+        let p = moved_path(a.notes[i].path, from, to)
+        if p == a.notes[i].path { continue }
+        a.notes[i].path = p.clone()
+        a.notes[i].auto = false
+        // On another volume it is another file.
+        if Native.mtime_ns(p) != 0 { a.notes[i].file = file_of(p) }
+    }
+    for i in 0..a.memory.parked.len() { a.memory.parked[i].path = moved_path(a.memory.parked[i].path, from, to) }
+    for i in 0..a.memory.places.len() { a.memory.places[i].path = moved_path(a.memory.places[i].path, from, to) }
+    move_all(mut a.back, from, to)
+    move_all(mut a.fwd, from, to)
+    move_all(mut a.cfg.pins, from, to)
+    move_all(mut a.cfg.latest, from, to)
+    // Open folders are found again by their paths.
+    for i in 0..a.tree.rows.len() { a.tree.rows[i].path = moved_path(a.tree.rows[i].path, from, to) }
+    a.tree.titles.remove(from)
+    a.tree.indexed = false
+    a.shelf.stale = true
+}
+
+/// Forgets a file or folder that went to the Trash.
+fn App.forget(mut a: App, path: str) {
+    let gone: str = "$path/"
+    a.memory.parked.retain(|n| n.path != path && !n.path.starts_with(gone))
+    a.memory.places.retain(|p| p.path != path && !p.path.starts_with(gone))
+    a.back.retain(|p| p != path && !p.starts_with(gone))
+    a.fwd.retain(|p| p != path && !p.starts_with(gone))
+    a.cfg.pins.retain(|p| p != path && !p.starts_with(gone))
+    a.cfg.latest.retain(|p| p != path && !p.starts_with(gone))
+    a.tree.indexed = false
+    a.shelf.stale = true
+}
+
+/// Goes one note back, or forward. Files that are gone are passed over.
+fn App.travel(mut a: App, ahead: bool) needs { std.sys.Fs, Native } {
+    loop {
+        let next = if ahead { a.fwd.try_pop() } else { a.back.try_pop() }
+        let .Some(p) = next else { return }
+        let here = a.notes[a.cur].path.clone()
+        if p == here || Native.mtime_ns(p) == 0 { continue }
+        // A blank note nobody wrote in is not worth a tab.
+        if a.notes.len() > 1 && a.untouched(a.cur) { a.drop_tab(a.cur) }
+        let back = a.back.clone()
+        let fwd = a.fwd.clone()
+        a.open_note(p, false)
+        if a.notes[a.cur].path == here && !here.is_empty() { continue }
+        if !here.is_empty() { if ahead { back.push(here) } else { fwd.push(here) } }
+        a.back = move back
+        a.fwd = move fwd
+        return
+    }
+}

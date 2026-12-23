@@ -1,0 +1,24 @@
+/// Writer: a native Markdown editor (GPL-3.0-only, a port of joelbqz/writer-computer).
+Package {
+    name: "writer"
+    version: "0.1.0"
+    entry: "writer.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["wr_*"]
+        macos: Link {
+            c_sources: ["native/shim.m", "native/bench.c"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "CoreText", "CoreServices", "NaturalLanguage", "UniformTypeIdentifiers"]
+        }
+    }
+}

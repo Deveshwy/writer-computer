@@ -1,0 +1,209 @@
+/// A drawing as a flat list of steps, which `wr_draw` in the shim turns into pixels.
+namespace writer
+
+/// Colors a diagram is made of, taken from the page.
+@derive(Copy, Eq)
+pub struct Inks { pub bg: u32 = 0xFFFFFF, pub fg: u32 = 0, pub accent: u32 = 0xFF6A00, pub dark: bool = false }
+
+/// `a` with `t` of `b` in it.
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for s in 0..3 {
+        let k = s.to_u32() * 8
+        let x = ((a >> k) & 255).to_f32()
+        let y = ((b >> k) & 255).to_f32()
+        out |= (x + (y - x) * t + 0.5).to_u32() << k
+    }
+    out
+}
+
+pub fn Inks.tone(k: Inks, t: f32) -> u32 { blend(k.bg, k.fg, t) }
+/// Fill and outline of boxes, lines, and quiet text.
+fn Inks.box(k: Inks) -> u32 { if k.dark { k.tone(0.065) } else { blend(k.bg, 0xFFFFFF, 0.9) } }
+fn Inks.edge(k: Inks) -> u32 { k.tone(if k.dark { 0.26 } else { 0.24 }) }
+fn Inks.line(k: Inks) -> u32 { k.tone(if k.dark { 0.5 } else { 0.55 }) }
+fn Inks.quiet(k: Inks) -> u32 { k.tone(if k.dark { 0.62 } else { 0.64 }) }
+fn Inks.wash(k: Inks) -> u32 { k.tone(if k.dark { 0.035 } else { 0.03 }) }
+fn Inks.tint(k: Inks) -> u32 { blend(k.bg, k.accent, if k.dark { 0.16 } else { 0.11 }) }
+
+/// Text size inside boxes, and the smaller one on lines. The page scales them with its own size.
+pub const T_BOX: f32 = 13.5
+pub const T_LINE: f32 = 12.0
+pub const REG: u32 = 0
+pub const MED: u32 = 1
+pub const SEMI: u32 = 2
+
+/// Letter widths, so text can be measured without asking the system each time.
+pub struct Widths { pub adv: Vec<f32> = [] }
+
+pub fn Widths.of(w: Widths, t: str, size: f32, weight: u32) -> f32 {
+    let x: f32 = 0.0
+    for c in t.chars() {
+        let u: u32 = c
+        if u < 256 && !w.adv.is_empty() { x += w.adv[(weight * 256 + u).to_u64()] } else if u < 256 { x += 0.56 } else if u >= 0x2E80 { x += 1.0 } else { x += 0.6 }
+    }
+    x * size
+}
+
+/// Breaks `t` at spaces into lines no wider than `wide`. `<br>` and `\n` break too.
+pub fn Widths.wrap(w: Widths, t: str, size: f32, weight: u32, wide: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let flat = t.replace("<br/>", "\n").replace("<br />", "\n").replace("<br>", "\n").replace("\\n", "\n")
+    for part in flat.split("\n") {
+        let row: str = ""
+        for word in part.trim().split(" ") {
+            if word.is_empty() { continue }
+            let next: str = if row.is_empty() { word.clone() } else { "$row $word" }
+            if !row.is_empty() && w.of(next, size, weight) > wide {
+                out.push(row.clone())
+                row = word.clone()
+            } else { row = next }
+        }
+        out.push(row)
+    }
+    out
+}
+
+fn widest(w: Widths, rows: Vec<str>, size: f32, weight: u32) -> f32 {
+    let x: f32 = 0.0
+    for r in rows { x = std.num.max(x, w.of(r, size, weight)) }
+    x
+}
+
+@derive(Copy, Eq)
+pub struct P2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+fn p2(x: f32, y: f32) -> P2 { P2 { x, y } }
+
+pub struct Draw {
+    pub ops: Vec<f32> = []
+    pub text: str = ""
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+fn Draw.step(mut d: Draw, code: f32, a: Vec<f32>) {
+    d.ops.push(code)
+    for v in a { d.ops.push(v) }
+}
+fn Draw.move_to(mut d: Draw, p: P2) { d.step(1.0, [p.x, p.y]) }
+fn Draw.line_to(mut d: Draw, p: P2) { d.step(2.0, [p.x, p.y]) }
+fn Draw.curve_to(mut d: Draw, a: P2, b: P2, p: P2) { d.step(3.0, [a.x, a.y, b.x, b.y, p.x, p.y]) }
+fn Draw.shut(mut d: Draw) { d.step(4.0, []) }
+fn Draw.rect(mut d: Draw, x: f32, y: f32, w: f32, h: f32, r: f32) { d.step(5.0, [x, y, w, h, r]) }
+fn Draw.oval(mut d: Draw, x: f32, y: f32, w: f32, h: f32) { d.step(6.0, [x, y, w, h]) }
+fn Draw.arc(mut d: Draw, c: P2, r: f32, a: f32, b: f32) { d.step(7.0, [c.x, c.y, r, a, b]) }
+fn Draw.fill(mut d: Draw, c: u32) { d.step(8.0, [c.to_f32(), 1.0]) }
+fn Draw.stroke(mut d: Draw, c: u32, w: f32) { d.step(9.0, [c.to_f32(), 1.0, w, 0.0, 0.0, 1.0]) }
+fn Draw.dash(mut d: Draw, c: u32, w: f32, on: f32, off: f32) { d.step(9.0, [c.to_f32(), 1.0, w, on, off, 0.0]) }
+/// Fills and outlines.
+fn Draw.both(mut d: Draw, f: u32, c: u32, w: f32) {
+    d.step(10.0, [f.to_f32(), 1.0])
+    d.stroke(c, w)
+}
+/// `align` is 0 left of `x` on, 1 centered on it, 2 ending there; `y` is the middle of the letters.
+fn Draw.word(mut d: Draw, t: str, x: f32, y: f32, size: f32, weight: u32, align: f32, c: u32) {
+    if t.is_empty() { return }
+    let at = d.text.len()
+    d.text.push(t)
+    d.step(12.0, [x, y + size * 0.352, size, if weight == 3 { -1.0 } else { weight.to_f32() }, align, c.to_f32(), 1.0, at.to_f32(), t.len().to_f32()])
+}
+/// Lines of text stacked around the middle `y`.
+fn Draw.words(mut d: Draw, rows: Vec<str>, x: f32, y: f32, size: f32, weight: u32, align: f32, c: u32) {
+    let lead = size * 1.3
+    for i in 0..rows.len() { d.word(rows[i], x, y + (i.to_f32() - (rows.len() - 1).to_f32() / 2.0) * lead, size, weight, align, c) }
+}
+
+/// Unit vector from `a` to `b`.
+fn toward(a: P2, b: P2) -> P2 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = std.f32.sqrt(dx * dx + dy * dy)
+    if l < 0.001 { p2(0.0, 1.0) } else { p2(dx / l, dy / l) }
+}
+
+/// A filled arrowhead with its tip at `p`, pointing along `u`.
+fn Draw.head(mut d: Draw, p: P2, u: P2, c: u32) {
+    let l: f32 = 8.0
+    let w: f32 = 3.6
+    d.move_to(p)
+    d.line_to(p2(p.x - u.x * l - u.y * w, p.y - u.y * l + u.x * w))
+    d.line_to(p2(p.x - u.x * l * 0.78, p.y - u.y * l * 0.78))
+    d.line_to(p2(p.x - u.x * l + u.y * w, p.y - u.y * l - u.x * w))
+    d.shut()
+    d.step(10.0, [c.to_f32(), 1.0])
+    d.stroke(c, 0.8)
+}
+
+/// An open head, for messages nobody waits for.
+fn Draw.vee(mut d: Draw, p: P2, u: P2, c: u32, w: f32) {
+    d.move_to(p2(p.x - u.x * 7.0 - u.y * 4.0, p.y - u.y * 7.0 + u.x * 4.0))
+    d.line_to(p)
+    d.line_to(p2(p.x - u.x * 7.0 + u.y * 4.0, p.y - u.y * 7.0 - u.x * 4.0))
+    d.stroke(c, w)
+}
+
+fn Draw.cross(mut d: Draw, p: P2, c: u32) {
+    d.move_to(p2(p.x - 4.0, p.y - 4.0))
+    d.line_to(p2(p.x + 4.0, p.y + 4.0))
+    d.move_to(p2(p.x - 4.0, p.y + 4.0))
+    d.line_to(p2(p.x + 4.0, p.y - 4.0))
+    d.stroke(c, 1.5)
+}
+
+/// Series colors: the accent and the text color in turn, each time quieter.
+fn Inks.series(k: Inks, i: u64) -> u32 {
+    let s: [f32; 4] = [1.0, 0.62, 0.36, 0.2]
+    let g: [f32; 4] = [0.8, 0.5, 0.3, 0.17]
+    let j = (i / 2) % 4
+    if i % 2 == 0 { blend(k.bg, k.accent, s[j]) } else { k.tone(g[j]) }
+}
+
+// ---- Reading Mermaid source
+
+/// Source lines without comments, `%%{init}%%` blocks and blank ones.
+fn diagram_lines(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let front = false
+    let n: u64 = 0
+    for raw in src.split("\n") {
+        let t = raw.trim()
+        n += 1
+        if t == "---" && (out.is_empty() || front) { front = !front; continue }
+        if front || t.is_empty() || t.starts_with("%%") { continue }
+        let s: view str = t
+        out.push(if s.ends_with(";") { let c: view str = s[..s.len() - 1]; c.to_owned() } else { s.to_owned() })
+    }
+    out
+}
+
+/// The text after `key` and a space, when the line starts with it.
+fn tail_of(t: str, key: str) -> Option<str> {
+    if !t.starts_with(key) { return .None }
+    let rest: view str = t[key.len()..]
+    if !rest.is_empty() && !rest.starts_with(" ") && !rest.starts_with("\t") { return .None }
+    .Some(rest.trim())
+}
+
+/// `a` and `b` of `a<sep>b`, trimmed.
+fn cut_at(t: str, sep: str) -> Option<(str, str)> {
+    let r = try t.find(sep)
+    let .Some(i) = r.ok() else { return .None }
+    let a: view str = t[..i]
+    let b: view str = t[i + sep.len()..]
+    .Some((a.trim(), b.trim()))
+}
+
+fn unquote(t: str) -> str {
+    let s = t.trim()
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        let v: view str = s[1..s.len() - 1]
+        return v.to_owned()
+    }
+    s
+}
+
+/// `#35;` and `#quot;` as Mermaid writes special characters.
+fn entities(t: str) -> str {
+    if !t.contains("#") && !t.contains("&") { return t.clone() }
+    t.replace("#quot;", "\"").replace("&quot;", "\"").replace("#lt;", "<").replace("&lt;", "<").replace("#gt;", ">").replace("&gt;", ">").replace("&amp;", "&").replace("#amp;", "&").replace("#59;", ";").replace("#35;", "#")
+}

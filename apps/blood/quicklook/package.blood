@@ -1,0 +1,13 @@
+/// The Finder preview: Markdown in, one styled HTML page out.
+Package {
+    name: "preview"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "math.tex", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["wr_page_*"] }
+}

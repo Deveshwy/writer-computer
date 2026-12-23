@@ -1,0 +1,175 @@
+/// What notes are called: the title in the text, the name a new note's file gets, and names people type.
+namespace writer
+
+/// The title a note gives itself: `title:` in its front matter, or a level 1 heading at the very top.
+pub fn title_in(text: str) -> str {
+    let front = false
+    let first = true
+    for raw in text.lines() {
+        let l = raw.trim_view()
+        if first {
+            first = false
+            if raw.trim_end_view() == "---" {
+                front = true
+                continue
+            }
+        }
+        if front {
+            if raw.trim_end_view() == "---" { front = false }
+            else if l.starts_with("title:") {
+                let v = l[6..].trim_view()
+                let n = v.len()
+                if n > 1 && (v.byte(0) == '"' || v.byte(0) == '\'') && v.byte(n - 1) == v.byte(0) { v = v[1..n - 1] }
+                if !v.is_empty() { return v.to_owned() }
+            }
+            continue
+        }
+        if l.is_empty() { continue }
+        return if l.starts_with("# ") { l[2..].trim() } else { "" }
+    }
+    ""
+}
+
+/// The part of a note that can hold its title.
+fn top_of(d: Doc) -> str {
+    let o: str = ""
+    for l in d.lines {
+        if o.len() + l.text.len() > 4096 { break }
+        o.push(l.text)
+        o.push("\n")
+        if l.state == 0 && !l.text.trim_view().is_empty() && l.text.trim_view() != "---" { break }
+    }
+    o
+}
+
+/// The line that names a new note: the first one with text after the front matter.
+fn title_line(d: Doc) -> u64 {
+    for i in 0..d.lines.len() { if d.lines[i].state == 0 && !d.lines[i].text.trim_view().is_empty() && d.lines[i].text != "---" { return i } }
+    0
+}
+
+/// The file name a line of text makes, without an extension; `Untitled` when nothing is left of it.
+pub fn stem_in(line: str) -> str {
+    let l = line.trim_view()
+    let i: u64 = 0
+    while i < l.len() && l.byte(i) == '#' { i += 1 }
+    if i > 0 && i <= 6 && (i == l.len() || l.byte(i) == ' ' || l.byte(i) == '\t') {
+        l = l[i..].trim_view()
+        let e = l.len()
+        while e > 0 && l.byte(e - 1) == '#' { e -= 1 }
+        if e < l.len() && (e == 0 || l.byte(e - 1) == ' ') { l = l[..e].trim_view() }
+    }
+    let o: str = ""
+    let gap = false
+    let n: u64 = 0
+    // Where the last word that still fits ends.
+    let cut: u64 = 0
+    for c in l.chars() {
+        let u = c
+        if u == ' ' || u == '\t' || u == 0xA0 {
+            gap = true
+            continue
+        }
+        if gap && !o.is_empty() {
+            cut = o.len()
+            o.push(" ")
+            n += 1
+        }
+        gap = false
+        if n >= 100 || o.len() > 200 {
+            if cut > 50 { o = o[..cut].clone() }
+            break
+        }
+        if u < 32 || u == 127 || u == '/' || u == '\\' || u == ':' || u == '*' || u == '?' || u == '"' || u == '<' || u == '>' || u == '|' { o.push("-") } else { o.push_char(c) }
+        n += 1
+    }
+    let s = bare(o)
+    if s.is_empty() { "Untitled" } else { s }
+}
+
+/// Without dots and spaces at either end: a leading dot hides a file.
+fn bare(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == '.' || s.byte(a) == ' ') { a += 1 }
+    while b > a && (s.byte(b - 1) == '.' || s.byte(b - 1) == ' ') { b -= 1 }
+    let t: view str = s[a..b]
+    t.to_owned()
+}
+
+/// A typed name made fit for a file: no slashes, colons or control characters, not hidden, not too long.
+pub fn clean_name(typed: str) -> str {
+    let o: str = ""
+    for c in typed.trim_view().chars() {
+        if o.len() > 200 { break }
+        let u = c
+        if u < 32 || u == 127 || u == '/' || u == ':' { o.push("-") } else { o.push_char(c) }
+    }
+    let i: u64 = 0
+    while i < o.len() && (o.byte(i) == '.' || o.byte(i) == ' ') { i += 1 }
+    o[i..].trim()
+}
+
+/// Keeps `Note.title` in step with the text, and the sidebar in step with it.
+fn App.entitle(mut a: App, i: u64) {
+    let rev = a.notes[i].ed.doc.rev
+    if a.notes[i].title_rev == rev { return }
+    a.notes[i].title_rev = rev
+    let t = if a.cfg.titles || a.notes[i].path.is_empty() { title_in(top_of(a.notes[i].ed.doc)) } else { "" }
+    if t == a.notes[i].title { return }
+    a.notes[i].title = t.clone()
+    let p = a.notes[i].path.clone()
+    if p.is_empty() || !a.cfg.titles { return }
+    a.tree.titles.insert(p.clone(), t.clone())
+    for k in 0..a.tree.rows.len() { if a.tree.rows[k].path == p { a.tree.rows[k].label = if t.is_empty() { title_of(p) } else { t.clone() } } }
+    a.shelf.stale = true
+}
+
+/// A page for a new note, which gets its name from what is written at its top.
+pub fn App.fresh(mut a: App, text: str, dir: str) {
+    if text.is_empty() || !a.untouched(a.cur) { a.blank() }
+    a.keys += 1
+    let i = a.cur
+    a.notes[i].ed = Ed.of(text)
+    a.notes[i].ed.doc.born = a.keys
+    a.notes[i].ed.doc.sels = [Sel.at(a.notes[i].ed.doc.end())]
+    a.notes[i].auto = true
+    a.notes[i].dir = dir.clone()
+    a.notes[i].title_rev = std.u64.MAX
+}
+
+/// Note `i` never had a file or any text: at most the mark of a heading.
+pub fn App.untouched(a: App, i: u64) -> bool {
+    if i >= a.notes.len() || !a.notes[i].path.is_empty() || a.notes[i].ed.doc.lines.len() != 1 { return false }
+    let t = a.notes[i].ed.doc.lines[0].text.trim_view()
+    t.is_empty() || (t == "#" && a.notes[i].auto)
+}
+
+/// The file name note `i` asks for.
+fn App.stem(a: App, i: u64) -> str {
+    let d: view Doc = a.notes[i].ed.doc
+    let t = title_in(top_of(d))
+    stem_in(if t.is_empty() { d.lines[title_line(d)].text.clone() } else { t })
+}
+
+/// Gives a new note's file its final name, once the line that names it is done.
+fn App.settle_name(mut a: App, i: u64) needs { Native } {
+    if !a.notes[i].auto || a.notes[i].path.is_empty() || a.notes[i].conflict || a.notes[i].failed != 0 { return }
+    let stem = a.stem(i)
+    if stem == "Untitled" { return }
+    a.notes[i].auto = false
+    let from = a.notes[i].path.clone()
+    if Native.mtime_ns(from) == 0 { return }
+    let dir = dir_name(from)
+    let n: u64 = 1
+    while n < 1000 {
+        let to: str = if n == 1 { "$dir/$stem.md" } else { "$dir/$stem $n.md" }
+        if to == from { return }
+        if Native.rename(from, to) == 1 {
+            a.moved(from, to)
+            return
+        }
+        if Native.mtime_ns(to) == 0 { return }
+        n += 1
+    }
+}

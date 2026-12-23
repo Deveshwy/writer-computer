@@ -1,0 +1,1081 @@
+/// Turns one source line into positioned text runs. Only lines near the viewport are laid out.
+namespace writer
+
+/// Bytes outside the sentence being written in Focus mode.
+pub const S_OFF: u32 = 0x2000
+
+/// Host faces of the chosen typeface.
+@derive(Copy, Eq)
+pub struct Faces {
+    pub regular: u8 = 0
+    pub bold: u8 = 2
+    pub italic: u8 = 18
+    pub bold_italic: u8 = 19
+    pub mono: u8 = 4
+}
+
+/// Everything a layout depends on besides the text.
+@derive(Copy)
+pub struct Look {
+    pub faces: Faces = Faces {}
+    pub size: f32 = 16.0
+    pub lead: f32 = 1.75
+    /// Width of the text column.
+    pub width: f32 = 700.0
+    pub host: u64 = 0
+    /// Bumped when any field above changes.
+    pub epoch: u32 = 1
+    pub speech: bool = false
+    pub check: bool = false
+}
+
+/// A stretch of one style on one row. `x` and `top` are relative to the row block's origin.
+@derive(Copy)
+pub struct Run {
+    pub a: u32
+    pub b: u32
+    pub x: f32
+    pub w: f32
+    pub top: f32
+    /// Height of the text box; the host centers the glyphs in it.
+    pub tall: f32
+    pub size: f32
+    pub face: u8
+    pub ink: u8
+    pub style: u32
+    /// A set formula, one past its place in `Lay.sets`; 0 for text.
+    pub art: u32 = 0
+}
+
+@derive(Copy)
+pub struct Row {
+    pub a: u32
+    pub b: u32
+    pub x: f32
+    pub y: f32
+    pub h: f32
+    pub r0: u32
+    pub r1: u32
+}
+
+pub struct Lay {
+    pub key: u64 = 0
+    /// The constructs with marks, and which of them show theirs (see `touched_hash`).
+    pub pairs: Vec<Pair> = []
+    pub shown: u64 = 0
+    pub rows: Vec<Row> = []
+    pub runs: Vec<Run> = []
+    pub sets: Vec<Set> = []
+    pub h: f32 = 0.0
+    pub block: Block = Block {}
+    /// Left edge of the content, after quote bars and list markers.
+    pub inset: f32 = 0.0
+    /// Space below the line that its background leaves empty.
+    pub tail: f32 = 0.0
+    /// Left edge of the list marker.
+    pub mark_x: f32 = 0.0
+    /// Front matter being edited sits in a box.
+    pub slab: bool = false
+    pub table: bool = false
+    pub head: bool = false
+    /// Cell edges of a rendered table row.
+    pub cells: Vec<f32> = []
+    /// Local image shown under the line.
+    pub image: str = ""
+    pub image_id: ui.ImageId = ui.ImageId.none()
+    pub image_y: f32 = 0.0
+    pub image_w: f32 = 0.0
+    pub image_h: f32 = 0.0
+}
+
+/// A decoded picture living on the GPU. A failed one keeps `w == 0`.
+pub struct Pic {
+    pub path: str
+    pub id: ui.ImageId = ui.ImageId.none()
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// Column widths of the table laid out last.
+pub struct TableFit {
+    pub first: u64 = 0
+    pub last: u64 = 0
+    pub rev: u64 = 0
+    pub epoch: u32 = 0
+    pub cols: Vec<f32> = []
+    /// Per column: 0 left, 1 center, 2 right.
+    pub align: Vec<u8> = []
+    /// Changes with the column widths, so rows laid out for others are redone.
+    pub mark: u64 = 0
+    /// Cell widths of each line, and the document's line count when they were measured.
+    pub rows: Vec<Vec<f32>> = []
+    pub lines: u64 = 0
+}
+
+/// A run of quoted lines, as it was at `rev`.
+@derive(Copy)
+pub struct Quote { pub rev: u64 = 0, pub first: u64 = 1, pub last: u64 = 0 }
+
+/// Font metrics and scratch shared by all layouts.
+pub struct Kit {
+    pub asc: Vec<(u8, f32, f32, f32)> = []
+    pub flags: Vec<u32> = []
+    pub inks: Vec<u8> = []
+    /// Where carets and selections touch the line laid out next.
+    pub touch: Vec<(u64, u64)> = []
+    /// The quote looked at last.
+    pub quote: Quote = Quote {}
+    pub fit: TableFit = TableFit {}
+    /// Other tables seen lately, so several can be in view.
+    pub fits: Vec<TableFit> = []
+    /// Lexer states before every `LEX_STEP`th line of the fence opened at `lex_open`.
+    pub lex_at: Vec<syntax.Lexer> = []
+    pub lex_open: u64 = 0
+    pub lex_rev: u64 = std.u64.MAX
+    /// Layouts made since the last full sweep, and the line that sweep has reached.
+    pub made: u64 = 0
+    pub swept: u64 = 0
+    /// Folder that relative picture paths start from.
+    pub dir: str = ""
+    pub pics: Vec<Pic> = []
+    pub math: MathFont = MathFont {}
+    pub span: Span = Span {}
+    pub spans: Vec<Span> = []
+    pub arts: Arts = Arts {}
+}
+
+/// Loads a picture once. Remote addresses are never fetched.
+priv fn Kit.picture(mut k: Kit, host: u64, src: str) -> (ui.ImageId, f32, f32) needs { ui.WindowHost, Native } {
+    let none: (ui.ImageId, f32, f32) = (ui.ImageId.none(), 0.0, 0.0)
+    if src.is_empty() || src.contains("://") || src.starts_with("data:") { return none }
+    let path: str = if src.starts_with("/") { src.clone() } else { "${k.dir}/${unescape(src)}" }
+    for p in k.pics { if p.path == path { return (p.id, p.w, p.h) } }
+    let size = Native.picture_size(path, PIC_MAX)
+    let w = size >> 32
+    let h = size & 0xFFFF_FFFF
+    let pic = Pic { path }
+    // The cap on bytes leaves out pictures too tall to be worth showing.
+    if w > 0 && h > 0 && w * h <= PIC_MAX * PIC_MAX {
+        let buf: Vec<u8> = std.Vec.filled(w * h * 4, 0)
+        let raw = if Native.picture(w, h, mut buf) == 1 { ui.WindowHost.image(host, 0, buf, w, h) } else { 0 }
+        if raw != 0 {
+            pic.id = ui.ImageId { raw: raw.to_u32() }
+            pic.w = w.to_f32() / 2.0
+            pic.h = h.to_f32() / 2.0
+        }
+    }
+    let out = (pic.id, pic.w, pic.h)
+    k.pics.push(move pic)
+    out
+}
+
+const PIC_MAX: u64 = 1600
+
+/// Decodes `%20` and friends.
+pub fn unescape(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && hex(s.byte(i + 1)) < 16 && hex(s.byte(i + 2)) < 16 {
+            out.push(hex(s.byte(i + 1)) * 16 + hex(s.byte(i + 2)))
+            i += 3
+        } else {
+            out.push(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+/// Ascent and descent of a face at a size.
+pub fn Kit.metrics(mut k: Kit, host: u64, face: u8, size: f32) -> (f32, f32) needs { ui.WindowHost } {
+    for i in 0..k.asc.len() {
+        let e = k.asc[i]
+        if e.0 == face && e.1 == size { return (e.2, e.3) }
+    }
+    let m: [f32; 4] = [size * 0.95, size * 0.25, 0.0, 0.0]
+    let _ = ui.WindowHost.font_metrics(host, size, face.to_u64(), mut m)
+    k.asc.push((face, size, m[0], m[1]))
+    (m[0], m[1])
+}
+
+/// x of each byte offset in `at`, for `text` set in one face.
+pub fn offsets(host: u64, text: [u8], size: f32, face: u8, at: Vec<u64>) -> Vec<f32> from {} needs { ui.WindowHost } {
+    let out: Vec<f32> = std.Vec.filled(at.len(), 0.0)
+    if at.is_empty() || text.is_empty() { return out }
+    if text.len() > 4096 && at.len() > 1 {
+        // Core Text walks the whole text for each offset, so a very long run is measured in parts.
+        let k: u64 = 0
+        let from: u64 = 0
+        let x: f32 = 0.0
+        while k < at.len() {
+            let part: Vec<u64> = []
+            while k + part.len() < at.len() && (part.is_empty() || at[k + part.len()] - from <= 2048) { part.push(at[k + part.len()] - from) }
+            let to = from + part[part.len() - 1]
+            let xs = if to > from { offsets(host, text[from..to], size, face, part) } else { std.Vec.filled(part.len(), 0.0) }
+            for i in 0..part.len() { out[k + i] = x + xs[i] }
+            k += part.len()
+            x += xs[part.len() - 1]
+            from = to
+        }
+        return out
+    }
+    let n = ui.WindowHost.field_offsets(host, text, size, face.to_u64(), at.view_of(), mut out)
+    if n == 0 {
+        for i in 0..at.len() { out[i] = at[i].to_f32() * size * 0.5 }
+    }
+    out
+}
+
+/// A breakable piece of a styled segment.
+@derive(Copy)
+priv struct Piece { a: u64, b: u64, w: f32, trim: f32, face: u8, size: f32, style: u32, ink: u8, brk: bool, art: u32 = 0 }
+
+/// The text style a block starts from.
+@derive(Copy)
+pub struct Base { pub face: u8, pub bold: u8, pub size: f32, pub line_h: f32 }
+
+priv fn face_for(lk: Look, base: Base, s: u32) -> u8 {
+    if (s & (S_CODE | S_MATH)) != 0 { return lk.faces.mono }
+    if base.bold == lk.faces.mono { return base.face }
+    let bold = (s & S_BOLD) != 0 || base.face == base.bold
+    if (s & S_ITALIC) != 0 { return if bold { lk.faces.bold_italic } else { lk.faces.italic } }
+    if bold { base.bold } else { base.face }
+}
+
+/// Splits `t[a..b]` at style changes and break opportunities, measured.
+priv fn pieces(lk: Look, base: Base, t: str, a: u64, b: u64, hide: bool, width: f32, f: Vec<u32>, inks: Vec<u8>, arts: Vec<Art>) -> Vec<Piece> needs { ui.WindowHost } {
+    let out: Vec<Piece> = []
+    let i = a
+    while i < b {
+        let s = f[i]
+        let ink = inks[i]
+        let e = i + 1
+        for q in arts {
+            if q.a != i { continue }
+            out.push(Piece { a: i, b: q.b, w: q.w, trim: q.trim, face: base.face, size: base.size, style: s, ink, brk: !q.last, art: q.id })
+            i = q.b
+        }
+        if i >= e { continue }
+        while e < b && f[e] == s && inks[e] == ink { e += 1 }
+        if hide && (s & (S_MARK | S_HANG)) != 0 && (s & S_OPEN) == 0 {
+            i = e
+            continue
+        }
+        let face = face_for(lk, base, s)
+        let size = if (s & (S_CODE | S_MATH)) != 0 && base.face != lk.faces.mono { base.size * 0.9 } else { base.size }
+        // Byte offsets, in pairs: where a word ends and where its trailing space ends.
+        let cuts: Vec<u64> = []
+        let j = i
+        while j < e {
+            let w0 = j
+            while j < e && t.byte(j) != ' ' && t.byte(j) != '\t' {
+                if t.byte(j) >= 0xE3 {
+                    // A line may break after it, but not inside a joined emoji.
+                    j = std.num.min(std.text.next_grapheme(t, j), e)
+                    break
+                }
+                j += 1
+                while j < e && (t.byte(j) & 0xC0) == 0x80 { j += 1 }
+            }
+            let w1 = j
+            while j < e && (t.byte(j) == ' ' || t.byte(j) == '\t') { j += 1 }
+            if j == w0 { j += 1 }
+            cuts.push(w1 - i)
+            cuts.push(j - i)
+        }
+        let raw: [u8] = t
+        let seg = raw[i..e]
+        let xs = offsets(lk.host, seg, size, face, cuts)
+        let room = std.num.min(width, 4000.0)
+        let at = i
+        let x: f32 = 0.0
+        for k in 0..(cuts.len() / 2) {
+            let to = i + cuts[k * 2 + 1]
+            let word = i + cuts[k * 2]
+            let w = xs[k * 2 + 1] - x
+            let trim = xs[k * 2] - x
+            let brk = word < to || (to > at && t.byte(at) >= 0xE3)
+            if trim > room {
+                split_long(lk, t, at, word, face, size, s, ink, room, mut out)
+                if word < to { out.push(Piece { a: word, b: to, w: w - trim, trim: 0.0, face, size, style: s, ink, brk: true }) }
+            } else {
+                out.push(Piece { a: at, b: to, w, trim, face, size, style: s, ink, brk })
+            }
+            at = to
+            x = xs[k * 2 + 1]
+        }
+        i = e
+    }
+    out
+}
+
+/// Breaks a word wider than the column between characters.
+priv fn split_long(lk: Look, t: str, a: u64, b: u64, face: u8, size: f32, style: u32, ink: u8, width: f32, mut out: Vec<Piece>) needs { ui.WindowHost } {
+    let cuts: Vec<u64> = []
+    let j = a
+    while j < b {
+        j = std.num.min(std.text.next_grapheme(t, j), b)
+        cuts.push(j - a)
+    }
+    let raw: [u8] = t
+    let seg = raw[a..b]
+    let xs = offsets(lk.host, seg, size, face, cuts)
+    let from: u64 = 0
+    let x0: f32 = 0.0
+    for k in 0..cuts.len() {
+        let next = if k + 1 < cuts.len() { xs[k + 1] } else { 1.0e9 }
+        if next - x0 > width {
+            let w = xs[k] - x0
+            out.push(Piece { a: a + from, b: a + cuts[k], w, trim: w, face, size, style, ink, brk: true })
+            from = cuts[k]
+            x0 = xs[k]
+        }
+    }
+}
+
+/// Room between inline code or a highlight and the word beside it, so its box sticks to neither.
+priv fn code_gap(ps: Vec<Piece>, i: u64, start: u64) -> f32 {
+    if i == start || chip(ps[i].style) == chip(ps[i - 1].style) { 0.0 } else { 2.5 }
+}
+/// Which box a run sits in: 1 for inline code, 2 for a highlight.
+priv fn chip(s: u32) -> u8 { if (s & S_MARK) != 0 { 0 } else if (s & S_CODE) != 0 { 1 } else if (s & S_HILITE) != 0 { 2 } else { 0 } }
+
+/// Wraps `t[a..b]` into rows of `width` starting at (`x0`, `y0`). Returns the bottom.
+pub fn flow(lk: Look, mut kit: Kit, base: Base, t: str, a: u64, b: u64, hide: bool, x0: f32, y0: f32, width: f32, mut lay: Lay) -> f32 needs { ui.WindowHost, Native } {
+    let arts: Vec<Art> = if hide { set_inline(mut kit, lk, base, t, a, b, width, mut lay) } else { [] }
+    let ps = pieces(lk, base, t, a, b, hide, width, kit.flags, kit.inks, arts)
+    let (asc, desc) = kit.metrics(lk.host, base.face, base.size)
+    let y = y0
+    let i: u64 = 0
+    let n = ps.len()
+    let row_a = a
+    loop {
+        let r0 = lay.runs.len()
+        let x: f32 = 0.0
+        let start = i
+        while i < n {
+            // One unbreakable group: pieces up to the next break opportunity.
+            let e = i
+            let gw: f32 = 0.0
+            while e < n {
+                gw += (if ps[e].brk || e + 1 == n { ps[e].trim } else { ps[e].w }) + code_gap(ps, e, start)
+                e += 1
+                if ps[e - 1].brk { break }
+            }
+            if x + gw > width && i > start { break }
+            while i < e {
+                let p = ps[i]
+                x += code_gap(ps, i, start)
+                let (pa, pd) = kit.metrics(lk.host, p.face, p.size)
+                let last = lay.runs.len()
+                if last > r0 && p.art + lay.runs[last - 1].art == 0 && lay.runs[last - 1].b == p.a.to_u32() && lay.runs[last - 1].style == p.style && lay.runs[last - 1].ink == p.ink && (width < NO_WRAP || p.b.to_u32() - lay.runs[last - 1].a < 512) {
+                    lay.runs[last - 1].b = p.b.to_u32()
+                    lay.runs[last - 1].w += p.w
+                } else {
+                    let top = y + (base.line_h - asc - desc) / 2.0 + asc - pa
+                    if p.art != 0 {
+                        pa = lay.sets[(p.art - 1).to_u64()].asc
+                        pd = lay.sets[(p.art - 1).to_u64()].desc
+                        top = y + (base.line_h - asc - desc) / 2.0 + asc - pa
+                    }
+                    lay.runs.push(Run { a: p.a.to_u32(), b: p.b.to_u32(), x: x0 + x, w: p.w, top, tall: pa + pd, size: p.size, face: p.face, ink: p.ink, style: p.style, art: p.art })
+                }
+                x += p.w
+                i += 1
+            }
+        }
+        let row_b = if i < n { ps[i].a } else { b }
+        // The space a row breaks at takes no room, so underlines stop at the word.
+        let e = lay.runs.len()
+        if i < n && e > r0 && ps[i - 1].trim < ps[i - 1].w { lay.runs[e - 1].w -= ps[i - 1].w - ps[i - 1].trim }
+        lay.rows.push(Row { a: row_a.to_u32(), b: row_b.to_u32(), x: x0, y, h: base.line_h, r0: r0.to_u32(), r1: lay.runs.len().to_u32() })
+        if !arts.is_empty() { y += fit_row(mut lay, r0, y, base.line_h, (base.line_h - asc - desc) / 2.0 + asc) }
+        y += base.line_h
+        row_a = row_b
+        if i >= n { break }
+    }
+    y
+}
+
+/// Width of leading whitespace in columns.
+priv fn indent_cols(t: str, from: u64, to: u64) -> f32 {
+    let c: f32 = 0.0
+    for i in from..to { c += if t.byte(i) == '\t' { 4.0 } else { 1.0 } }
+    c
+}
+
+/// How one line should be laid out this time.
+@derive(Copy, Eq)
+pub struct Want {
+    /// The caret is on this line, so marks that belong to the whole line show.
+    pub active: bool = false
+    /// Sentence kept bright in Focus mode; `a == b` for none.
+    pub focus_a: u64 = 0
+    pub focus_b: u64 = 0
+    /// The quote around the line is touched, so its `>` show.
+    pub quoted: bool = false
+}
+
+/// A heading written as text over a line of `=` or `-`.
+@derive(Copy)
+priv struct Setext { level: u8 = 0, first: u64 = 0, last: u64 = 0 }
+
+/// Text a setext heading can be made of: a plain line that could not be a table's.
+priv fn is_plain(d: Doc, i: u64) -> bool {
+    let l: view Line = d.lines[i]
+    if l.state != 0 || l.text.is_empty() || l.text.contains("|") { return false }
+    let b = classify(0, l.text)
+    b.kind == .Para && b.quote == 0 && b.mark == b.lead && underline_level(l.text) == 0
+}
+
+const SETEXT_MAX: u64 = 8
+
+/// The setext heading line `i` belongs to, its underline being `last`.
+priv fn setext(d: Doc, i: u64) -> Setext {
+    let n = d.lines.len()
+    let last = i
+    while last < n && last - i <= SETEXT_MAX && is_plain(d, last) { last += 1 }
+    if last == n || d.lines[last].state != 0 { return Setext {} }
+    let level = underline_level(d.lines[last].text)
+    if level == 0 { return Setext {} }
+    let first = last
+    while first > 0 && last - first <= SETEXT_MAX && is_plain(d, first - 1) { first -= 1 }
+    if first == last || last - first > SETEXT_MAX { return Setext {} }
+    Setext { level, first, last }
+}
+
+/// The quoted lines around line `i`, as far as they are looked at.
+priv fn Kit.quote_at(mut k: Kit, d: Doc, i: u64) -> (u64, u64) {
+    if k.quote.rev == d.rev && i >= k.quote.first && i <= k.quote.last { return (k.quote.first, k.quote.last) }
+    let a = i
+    while a > 0 && i - a < 200 && is_quoted(d.lines[a - 1].text) { a -= 1 }
+    let b = i
+    while b + 1 < d.lines.len() && b - i < 200 && is_quoted(d.lines[b + 1].text) { b += 1 }
+    k.quote = Quote { rev: d.rev, first: a, last: b }
+    (a, b)
+}
+
+priv fn is_quoted(t: str) -> bool {
+    let i: u64 = 0
+    while i < t.len() && i < 4 && t.byte(i) == ' ' { i += 1 }
+    i < t.len() && t.byte(i) == '>'
+}
+
+priv fn want_key(lk: Look, w: Want, table: u64) -> u64 {
+    lk.epoch.to_u64() * 0x1_0000_0000
+        ^ (if w.active { 1 } else { 0 })
+        ^ (if w.quoted { 2 } else { 0 })
+        ^ (table << 36)
+        ^ ((w.focus_a & 0x3FFF) << 4)
+        ^ ((w.focus_b & 0x3FFF) << 18)
+}
+
+/// Lays out line `i` unless its cached layout still fits. Returns its height.
+pub fn lay_line(mut d: Doc, mut kit: Kit, lk: Look, i: u64, asked: Want) -> f32 needs { ui.WindowHost, Native } {
+    let w = asked
+    let table: u64 = 0
+    let state = d.lines[i].state
+    if state == 0 && d.lines[i].text.contains("|") {
+        if find_table(d, mut kit, lk, i) {
+            table = if d.touches(kit.fit.first, kit.fit.last) { 1 } else { 2 + kit.fit.mark * 4 }
+        }
+    }
+    let block = classify(state, d.lines[i].text)
+    let fig: u64 = if block.kind == .Math || block.kind == .Fence || block.kind == .Code { kit.figure_key(d, i) } else if block.kind == .Front && in_front(d, i) { 1 } else { 0 }
+    if fig == 0 && block.kind == .Fence {
+        let s = kit.span_at(d, i)
+        if d.touches(s.first, s.last) { fig = 1 }
+    }
+    let under = Setext {}
+    if table == 0 && state == 0 && (block.kind is .Para | .Rule) && block.quote == 0 { under = setext(d, i) }
+    let is_under = under.level > 0 && i == under.last
+    let set: u64 = 0
+    if under.level > 0 {
+        set = under.level.to_u64() | (if i == under.first { 4 } else { 0 }) | (if is_under { 8 } else { 0 }) | (if is_under && d.touches(under.first, under.last) { 16 } else { 0 })
+        block = if is_under { Block { kind: .Para, lead: block.lead, mark: block.lead, body: block.lead } } else { Block { kind: .Heading, level: under.level, lead: block.lead, mark: block.lead, body: block.lead } }
+    }
+    // Which lines show their marks as a whole. The rest go by construct, so moving the caret inside
+    // one leaves the layout alone.
+    let whole = w.active && ((block.kind is .Rule | .Front | .Heading) || (block.kind == .Para && set == 0 && is_image(d.lines[i].text, block.body)))
+    let quoted = false
+    if block.quote > 0 {
+        let (qa, qb) = kit.quote_at(d, i)
+        quoted = d.touches(qa, qb)
+    }
+    w = Want { active: whole, quoted, ..w }
+    let key = want_key(lk, w, table + fig + set)
+    if d.lines[i].lay is .Some(l) && l.view().key == key && l.view().shown == touched_hash(l.view().pairs, kit.touch) { return d.lines[i].h }
+    let lay = Lay { key }
+    let t = d.lines[i].text.clone()
+    let n = t.len()
+    if table != 0 { block = Block { kind: .Table } }
+    lay.block = block
+    kit.flags.clear()
+    kit.inks.clear()
+    for _ in 0..n {
+        kit.flags.push(0)
+        kit.inks.push(0)
+    }
+    let size = lk.size
+    let prose = Base { face: lk.faces.regular, bold: lk.faces.bold, size, line_h: round_px(size * lk.lead) }
+    let mono = Base { face: lk.faces.mono, bold: lk.faces.mono, size: round_half(size * 0.875), line_h: round_px(size * 1.5) }
+    let quote_x = block.quote.to_f32() * size * 1.25
+    let h: f32 = 0.0
+    if fig > 1 && figure(d, mut kit, lk, i, mut lay) {
+        h = lay.h
+        d.lines[i].h = h
+        d.lines[i].lay = .Some(Box.new(move lay))
+        kit.made += 1
+        return h
+    }
+    match block.kind {
+        .Blank => {
+            lay.inset = quote_x
+            // An empty line is a paragraph gap, not a full line.
+            let gap = Base { line_h: prose.line_h, ..prose }
+            h = flow(lk, mut kit, gap, t, n, n, false, quote_x, 0.0, lk.width - quote_x, mut lay)
+        }
+        .Para if is_under => {
+            // The line under a heading keeps its height, whether its marks show or not.
+            for k in 0..n { kit.flags[k] = S_MARK }
+            h = flow(lk, mut kit, Base { line_h: round_px(size * 0.7), ..mono }, t, block.lead, n, (set & 16) == 0, 0.0, 0.0, lk.width, mut lay)
+        }
+        .Rule | .Para => {
+            inline_pairs(t, block.body, mut kit.flags, mut lay.pairs)
+            ref_links(t, block.body, mut kit.flags)
+            lay.shown = open_pairs(lay.pairs, kit.touch, mut kit.flags)
+            if block.kind == .Rule {
+                for k in 0..n { kit.flags[k] = S_MARK }
+            }
+            lay.inset = quote_x
+            decorate(mut kit, lk, t, block.body)
+            focus_flags(mut kit, w)
+            h = flow(lk, mut kit, prose, t, block.lead, n, !w.active, quote_x, 0.0, lk.width - quote_x, mut lay)
+            if block.kind == .Para {
+                image_line(t, block.body, mut lay)
+                let (id, pw, ph) = kit.picture(lk.host, lay.image)
+                if pw > 0.0 {
+                    let k = std.num.min(1.0, (lk.width - quote_x) / pw)
+                    if !w.active {
+                        lay.runs.clear()
+                        lay.rows.truncate(1)
+                        lay.rows[0].r0 = 0
+                        lay.rows[0].r1 = 0
+                        h = 0.0
+                    }
+                    lay.image_id = id
+                    lay.image_y = h + 8.0
+                    lay.image_w = pw * k
+                    lay.image_h = ph * k
+                    h += ph * k + 16.0
+                }
+            }
+        }
+        .Heading => {
+            let scale: f32 = match block.level { 1 => 1.6, 2 => 1.4, 3 => 1.2, 4 => 1.1, 5 => 1.0, _ => 0.9 }
+            let hs = round_half(size * scale)
+            let base = Base { face: lk.faces.bold, bold: lk.faces.bold, size: hs, line_h: round_px(hs * 1.3) }
+            for k in block.mark..block.body { kit.flags[k] = S_HANG }
+            inline_pairs(t, block.body, mut kit.flags, mut lay.pairs)
+            ref_links(t, block.body, mut kit.flags)
+            lay.shown = open_pairs(lay.pairs, kit.touch, mut kit.flags)
+            focus_flags(mut kit, w)
+            let above = if i == 0 || (set != 0 && i != under.first) { 0.0 } else { round_px(size * 0.75 - hs * 0.065) }
+            let from = if w.active { block.body } else { block.mark }
+            lay.inset = quote_x
+            h = flow(lk, mut kit, base, t, from, n, true, quote_x, above, lk.width - quote_x, mut lay)
+            if w.active && block.mark < block.body {
+                // The marks hang left of the text, so showing them never moves the heading.
+                let marks: view str = t[block.mark..block.body]
+                let mw = offsets(lk.host, marks, hs, lk.faces.regular, [block.body - block.mark])[0]
+                let top = lay.rows[0].y + (base.line_h - hs * 1.2) / 2.0
+                if lay.runs.len() > 0 { top = lay.runs[0].top }
+                lay.runs.push(Run { a: block.mark.to_u32(), b: block.body.to_u32(), x: quote_x - mw, w: mw, top, tall: if lay.runs.len() > 0 { lay.runs[0].tall } else { hs * 1.2 }, size: hs, face: lk.faces.regular, ink: 0, style: S_HANG })
+            }
+        }
+        .Bullet | .Ordered | .Task => {
+            for k in block.mark..block.body { kit.flags[k] = S_LIST }
+            inline_pairs(t, block.body, mut kit.flags, mut lay.pairs)
+            ref_links(t, block.body, mut kit.flags)
+            lay.shown = open_pairs(lay.pairs, kit.touch, mut kit.flags)
+            decorate(mut kit, lk, t, block.body)
+            focus_flags(mut kit, w)
+            let pad = indent_cols(t, block.lead, block.mark) * size * 0.75
+            let mw = size * 1.86
+            let mark_in: f32 = 0.0
+            if block.kind == .Ordered {
+                let m: view str = t[block.mark..block.body]
+                let own = offsets(lk.host, m, size, lk.faces.regular, [m.len()])[0]
+                mw = std.num.max(mw, own + 2.0)
+                // The number stands in the middle of its column.
+                mark_in = std.num.max((mw - own + size * 0.28) / 2.0, 0.0).floor()
+            }
+            lay.mark_x = quote_x + pad
+            lay.inset = lay.mark_x + mw
+            h = flow(lk, mut kit, prose, t, block.body, n, true, lay.inset, 0.0, std.num.max(lk.width - lay.inset, 80.0), mut lay)
+            let (asc, desc) = kit.metrics(lk.host, prose.face, size)
+            lay.runs.push(Run { a: block.mark.to_u32(), b: block.body.to_u32(), x: lay.mark_x + mark_in, w: mw - mark_in, top: lay.rows[0].y + (prose.line_h - asc - desc) / 2.0, tall: asc + desc, size, face: lk.faces.regular, ink: 0, style: S_LIST })
+        }
+        .Fence => {
+            let k = block.lead
+            while k < n && (t.byte(k) == ' ' || t.byte(k) == '`' || t.byte(k) == '~') {
+                kit.flags[k] = S_MARK
+                k += 1
+            }
+            for q in k..n { kit.flags[q] = S_DIM }
+            lay.inset = quote_x + size
+            // Room above the first line of code and below the last.
+            let opens = d.lines[i].state < FENCE
+            let named = opens && k < n
+            let tip = Base { line_h: if named { mono.line_h } else { round_px(mono.line_h * 0.6) }, ..mono }
+            h = flow(lk, mut kit, tip, t, block.lead, n, fig != 1, lay.inset, if named { round_px(size * 0.9) } else { 0.0 }, lk.width - lay.inset - size, mut lay)
+        }
+        .Code => {
+            highlight(d, mut kit, i)
+            lay.inset = quote_x + size
+            h = flow(lk, mut kit, mono, t, 0, n, false, lay.inset, 0.0, NO_WRAP, mut lay)
+        }
+        .Front => {
+            // Keys are dim and values plain; the fences show only while the caret is on them.
+            let c = 0
+            if n > 0 && t.byte(0) != ' ' && t.byte(0) != '-' { while c < n && t.byte(c) != ':' { c += 1 } }
+            if c < n && t.byte(c) == ':' { for k in 0..=c { kit.flags[k] = S_DIM } }
+            let edge = t.starts_with("---") || t.starts_with("...")
+            if edge { for k in 0..n { kit.flags[k] = S_MARK } }
+            if fig == 0 {
+                h = quiet_front(mut kit, lk, prose, t, c, edge, mut lay)
+                if edge && i > 0 { h += round_px(size * 0.4) }
+            } else {
+                lay.slab = true
+                lay.inset = size
+                let tall: f32 = if !edge { 1.0 } else if w.active { 0.8 } else if i == 0 { 0.4 } else { 0.55 }
+                let line = Base { line_h: round_px(mono.line_h * tall), ..mono }
+                h = flow(lk, mut kit, line, t, 0, n, edge && !w.active, size, if i == 0 { 10.0 } else { 0.0 }, lk.width - size * 2.0, mut lay)
+                if edge && i > 0 {
+                    if w.active { h += 8.0 }
+                    lay.tail = round_px(size * 0.4)
+                    h += lay.tail
+                }
+            }
+        }
+        .Math => {
+            for k in 0..n { kit.flags[k] = if t.byte(k) == '$' { S_MARK } else { S_MATH } }
+            h = flow(lk, mut kit, prose, t, 0, n, false, size, 0.0, lk.width - size, mut lay)
+        }
+        .Table => {
+            lay.table = true
+            if table == 1 {
+                for k in 0..n { if t.byte(k) == '|' { kit.flags[k] = S_DIM } }
+                lay.inset = size
+                h = flow(lk, mut kit, mono, t, 0, n, false, size, if i == kit.fit.first { 8.0 } else { 0.0 }, lk.width - size * 2.0, mut lay)
+                if i == kit.fit.last { h += 8.0 }
+            } else {
+                h = table_row(mut kit, lk, prose, t, i, mut lay)
+            }
+        }
+    }
+    if w.quoted && lay.rows.len() > 0 {
+        // In the gap left of the text, so showing them moves nothing.
+        let q: u64 = 0
+        let (asc, desc) = kit.metrics(lk.host, prose.face, size)
+        for k in 0..block.lead {
+            if t.byte(k) != '>' { continue }
+            lay.runs.push(Run { a: k.to_u32(), b: (k + 1).to_u32(), x: q.to_f32() * size * 1.25 + size * 0.36, w: size * 0.6, top: lay.rows[0].y + (lay.rows[0].h - asc - desc) / 2.0, tall: asc + desc, size, face: lk.faces.regular, ink: 0, style: S_HANG })
+            q += 1
+        }
+    }
+    lay.h = h
+    if d.lines[i].h != h {
+        d.lines[i].h = h
+        if i / SPAN < d.spans.len() { d.spans[i / SPAN] = -1.0 }
+    }
+    d.lines[i].lay = .Some(Box.new(move lay))
+    kit.made += 1
+    h
+}
+
+pub fn round_px(x: f32) -> f32 { (x + 0.5).to_u32().to_f32() }
+fn round_half(x: f32) -> f32 { (x * 2.0 + 0.5).to_u32().to_f32() / 2.0 }
+
+priv fn focus_flags(mut kit: Kit, w: Want) {
+    if w.focus_a == w.focus_b { return }
+    for k in 0..kit.flags.len() {
+        if k < w.focus_a || k >= w.focus_b { kit.flags[k] = kit.flags[k] | S_OFF }
+    }
+}
+
+/// Whether a caret or selection is in the front matter that line `i` belongs to.
+priv fn in_front(d: Doc, i: u64) -> bool {
+    let last = i
+    while last + 1 < d.lines.len() && last < 400 && d.lines[last + 1].state == FRONT { last += 1 }
+    let (a, b) = d.sels_on(0, last)
+    for q in a..b { if d.sels[q].lo().line <= last { return true } }
+    false
+}
+
+/// Front matter nobody is editing: small rows of names and values, without its punctuation.
+priv fn quiet_front(mut kit: Kit, lk: Look, prose: Base, t: str, c: u64, edge: bool, mut lay: Lay) -> f32 needs { ui.WindowHost, Native } {
+    let n = t.len()
+    if edge {
+        lay.rows.push(Row { a: 0, b: n.to_u32(), x: 0.0, y: 0.0, h: 1.0, r0: 0, r1: 0 })
+        return 1.0
+    }
+    let small = Base { size: round_half(lk.size * 0.79), line_h: round_px(lk.size * 1.5), ..prose }
+    let col = round_px(lk.size * 5.5)
+    let from: u64 = 0
+    let has = c < n && t.byte(c) == ':'
+    if has { from = c + 1 }
+    while from < n && t.byte(from) == ' ' { from += 1 }
+    lay.inset = col
+    let h = flow(lk, mut kit, small, t, from, n, false, col, 0.0, lk.width - col, mut lay)
+    if has {
+        let (asc, desc) = kit.metrics(lk.host, small.face, small.size)
+        lay.runs.push(Run { a: 0, b: c.to_u32(), x: 0.0, w: col, top: (small.line_h - asc - desc) / 2.0, tall: asc + desc, size: small.size, face: small.face, ink: 0, style: S_DIM })
+    }
+    h
+}
+
+/// Adds parts-of-speech colors and Style Check marks.
+priv fn decorate(mut kit: Kit, lk: Look, t: str, from: u64) needs { Native } {
+    if lk.check { style_check(t, from, mut kit.flags) }
+    if lk.speech { speech_inks(t, mut kit.inks) }
+}
+
+/// Syntax colors for a code line. The lexer state is kept every `LEX_STEP` lines of the fence seen
+/// last, so going up or typing deep in a long block never starts over from its first line.
+priv fn highlight(d: Doc, mut kit: Kit, i: u64) {
+    if kit.lex_rev != d.rev {
+        // States hold for the lines above the first one edited.
+        let lo: u64 = if d.since(kit.lex_rev) is .Some(k) { k.lo } else { 0 }
+        if lo <= kit.lex_open { kit.lex_at.clear() } else { kit.lex_at.truncate((lo - kit.lex_open - 1) / LEX_STEP + 1) }
+        kit.lex_rev = d.rev
+    }
+    if !kit.lex_covers(d, i) {
+        let open = i
+        while open > 0 && d.lines[open].state >= FENCE && i - open < LEX_MAX { open -= 1 }
+        // Too deep in a block to color.
+        if d.lines[open].state >= FENCE { return }
+        if open != kit.lex_open || kit.lex_at.is_empty() {
+            kit.lex_open = open
+            kit.lex_at = [syntax.start(fence_lang(d.lines[open].text))]
+        }
+    }
+    let first = kit.lex_open + 1
+    let k = std.num.min((i - first) / LEX_STEP, kit.lex_at.len() - 1)
+    let lx = kit.lex_at[k]
+    let at = first + k * LEX_STEP
+    while at < i {
+        lex_into(mut lx, d.lines[at].text, mut kit.inks, false)
+        at += 1
+        if at == first + kit.lex_at.len() * LEX_STEP { kit.lex_at.push(lx) }
+    }
+    lex_into(mut lx, d.lines[i].text, mut kit.inks, true)
+}
+
+/// Whether line `i` is in the block of the kept states, close after one of them.
+priv fn Kit.lex_covers(k: Kit, d: Doc, i: u64) -> bool {
+    if k.lex_at.is_empty() || i <= k.lex_open || i > k.lex_open + k.lex_at.len() * LEX_STEP { return false }
+    let at = i - (i - k.lex_open - 1) % LEX_STEP
+    while at <= i {
+        if d.lines[at].state < FENCE { return false }
+        at += 1
+    }
+    true
+}
+
+const LEX_STEP: u64 = 32
+const LEX_MAX: u64 = 2000
+
+/// Makes `kit.fit` the table last seen around line `i`, if it was one of the latest.
+priv fn Kit.recall(mut k: Kit, d: Doc, epoch: u32, i: u64) {
+    if k.fit.rev == d.rev && k.fit.epoch == epoch && i >= k.fit.first && i <= k.fit.last { return }
+    for j in 0..k.fits.len() {
+        if k.fits[j].epoch == epoch && d.since(k.fits[j].rev) is .Some(s) {
+            let at = was_line(d, s, k.fits[j].lines, i) ?? s.lo
+            if at < k.fits[j].first || at > k.fits[j].last { continue }
+            if k.fits.try_remove(j) is .Some(f) { k.fits.push(std.mem.replace(mut k.fit, f)) }
+            return
+        }
+    }
+}
+
+priv fn Kit.keep(mut k: Kit, move f: TableFit) {
+    if f.rows.is_empty() { return }
+    if k.fits.len() >= 6 { let _ = k.fits.try_remove(0) }
+    k.fits.push(move f)
+}
+
+/// Where the unchanged line `i` was when the document had `lines` lines.
+priv fn was_line(d: Doc, s: Kept, lines: u64, i: u64) -> Option<u64> {
+    let n = d.lines.len()
+    if i < s.lo { .Some(i) } else if i + s.tail >= n { .Some(i + lines - n) } else { .None }
+}
+
+/// Widths of a table row's cells.
+priv fn row_widths(mut kit: Kit, lk: Look, t: str, head: bool) -> Vec<f32> needs { ui.WindowHost, Native } {
+    let out: Vec<f32> = []
+    let face = if head { lk.faces.bold } else { lk.faces.regular }
+    let f: Vec<u32> = std.Vec.filled(t.len(), 0)
+    inline(t, 0, mut f)
+    for (a, b) in cells(t) {
+        let art = cell_math(mut kit, lk, face, t, a, b, mut f)
+        let vis: str = ""
+        let bold = false
+        let box: u8 = 0
+        let gaps: f32 = 0.0
+        let k = a
+        while k < b {
+            let e = k + 1
+            while e < b && (t.byte(e) & 0xC0) == 0x80 { e += 1 }
+            if (f[k] & S_BOLD) != 0 { bold = true }
+            if chip(f[k]) != box {
+                box = chip(f[k])
+                gaps += 2.5
+            }
+            if (f[k] & S_MARK) == 0 {
+                let g: view str = t[k..e]
+                vis.push(g)
+            }
+            k = e
+        }
+        let w = if vis.is_empty() { 0.0 } else { offsets(lk.host, vis, lk.size, if bold { lk.faces.bold } else { face }, [vis.len()])[0] }
+        out.push(w + art + gaps + 1.0)
+    }
+    out
+}
+
+/// The table around line `i`, measured. False when the lines are not a table.
+priv fn find_table(d: Doc, mut kit: Kit, lk: Look, i: u64) -> bool needs { ui.WindowHost, Native } {
+    kit.recall(d, lk.epoch, i)
+    if kit.fit.rev == d.rev && kit.fit.epoch == lk.epoch && i >= kit.fit.first && i <= kit.fit.last { return !kit.fit.cols.is_empty() }
+    let first = i
+    while first > 0 && i - first < 1000 && d.lines[first - 1].state == 0 && d.lines[first - 1].text.contains("|") { first -= 1 }
+    let last = i
+    while last + 1 < d.lines.len() && last - i < 1000 && d.lines[last + 1].state == 0 && d.lines[last + 1].text.contains("|") { last += 1 }
+    // The heading row is the one above the rule, even with other text above it.
+    let rule_at = first + 1
+    while rule_at <= last && !is_table_rule(d.lines[rule_at].text) { rule_at += 1 }
+    if rule_at <= last { if i + 1 >= rule_at { first = rule_at - 1 } else { last = rule_at - 2 } }
+    let old = std.mem.replace(mut kit.fit, TableFit { first, last, rev: d.rev, epoch: lk.epoch, lines: d.lines.len() })
+    let kept: Option<Kept> = if old.epoch == lk.epoch { d.since(old.rev) } else { .None }
+    // A line that only has a `|` in it (as formulas do) must not push the table's fit out.
+    if last == first || !is_table_rule(d.lines[first + 1].text) {
+        kit.keep(move old)
+        return false
+    }
+    let cols: Vec<f32> = []
+    let rows: Vec<Vec<f32>> = std.Vec.with_capacity(last + 1 - first)
+    for r in first..=last {
+        let row: Vec<f32> = []
+        if r != first + 1 {
+            // Rows an edit left alone keep their widths.
+            let was: Option<u64> = if kept is .Some(k) { was_line(d, k, old.lines, r) } else { .None }
+            let j = was ?? std.u64.MAX
+            row = if j >= old.first && j - old.first < old.rows.len() && (j == old.first) == (r == first) && j != old.first + 1 {
+                old.rows[j - old.first].clone()
+            } else { row_widths(mut kit, lk, d.lines[r].text, r == first) }
+        }
+        for c in 0..row.len() {
+            if c == cols.len() { cols.push(0.0) }
+            cols[c] = std.num.max(cols[c], row[c])
+        }
+        rows.push(move row)
+    }
+    if i < old.first || i > old.last { kit.keep(move old) }
+    kit.fit.rows = move rows
+    let pad = lk.size * 1.6
+    let total: f32 = 0.0
+    for c in cols { total += c + pad }
+    if total > lk.width {
+        // Narrow columns keep their width; the wide ones share what is left and wrap.
+        let fair = lk.width / cols.len().to_f32() - pad
+        let slack: f32 = 0.0
+        let wide: f32 = 0.0
+        for c in cols { if c <= fair { slack += fair - c } else { wide += c - fair } }
+        for k in 0..cols.len() {
+            if cols[k] > fair { cols[k] = std.num.max(fair + slack * (cols[k] - fair) / wide, 40.0) }
+        }
+    }
+    let mark: u64 = 0
+    for c in cols { mark = (mark * 31 + (c * 4.0).to_u64()) & 0x3F_FFFF }
+    kit.fit.mark = mark
+    let rule: view str = d.lines[first + 1].text
+    let align: Vec<u8> = []
+    for (a, b) in cells(rule) {
+        let l = b > a && rule.byte(a) == ':'
+        let r = b > a && rule.byte(b - 1) == ':'
+        align.push(if l && r { 1 } else if r { 2 } else { 0 })
+    }
+    kit.fit.align = move align
+    kit.fit.cols = move cols
+    true
+}
+
+/// Byte ranges of a table line's cells, trimmed.
+pub fn cells(t: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = 0
+    while i < t.len() && t.byte(i) == ' ' { i += 1 }
+    if i < t.len() && t.byte(i) == '|' { i += 1 }
+    let from = i
+    while i <= t.len() {
+        let stop = i == t.len() || (t.byte(i) == '|' && (i == 0 || t.byte(i - 1) != '\\'))
+        if stop {
+            if i == t.len() && t[from..i].trim().is_empty() { break }
+            let a = from
+            let b = i
+            while a < b && t.byte(a) == ' ' { a += 1 }
+            while b > a && t.byte(b - 1) == ' ' { b -= 1 }
+            out.push((a, b))
+            from = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn table_row(mut kit: Kit, lk: Look, prose: Base, t: str, i: u64, mut lay: Lay) -> f32 needs { ui.WindowHost, Native } {
+    let pad = lk.size * 1.6
+    let x: f32 = lk.size * 0.8
+    let gap = lk.size * 0.5
+    let cell = Base { line_h: round_px(lk.size * 1.4), ..prose }
+    lay.cells.push(0.0)
+    let cols = kit.fit.cols.clone()
+    for c in cols { lay.cells.push(lay.cells[lay.cells.len() - 1] + c + pad) }
+    if i == kit.fit.first + 1 {
+        lay.rows.push(Row { a: 0, b: t.len().to_u32(), x: 0.0, y: 0.0, h: 1.0, r0: 0, r1: 0 })
+        return 1.0
+    }
+    lay.head = i == kit.fit.first
+    let base = if lay.head { Base { face: lk.faces.bold, ..cell } } else { cell }
+    inline(t, 0, mut kit.flags)
+    let cs = cells(t)
+    let h = cell.line_h + gap
+    let firsts: Vec<u64> = []
+    for c in 0..std.num.min(cs.len(), cols.len()) {
+        let (a, b) = cs[c]
+        let r0 = lay.rows.len()
+        firsts.push(r0)
+        h = std.num.max(h, flow(lk, mut kit, base, t, a, b, true, x, gap, cols[c], mut lay))
+        let side: u8 = if c < kit.fit.align.len() { kit.fit.align[c] } else { 0 }
+        if side != 0 {
+            for r in r0..lay.rows.len() {
+                let used: f32 = 0.0
+                for k in lay.rows[r].r0.to_u64()..lay.rows[r].r1.to_u64() { used += lay.runs[k].w }
+                let dx = std.num.max(cols[c] - used, 0.0) * (if side == 1 { 0.5 } else { 1.0 })
+                lay.rows[r].x += dx
+                for k in lay.rows[r].r0.to_u64()..lay.rows[r].r1.to_u64() { lay.runs[k].x += dx }
+            }
+        }
+        x += cols[c] + pad
+    }
+    // A row without cells, a lone `|`, still has a place for the caret.
+    if lay.rows.is_empty() { lay.rows.push(Row { a: 0, b: t.len().to_u32(), x, y: gap, h: cell.line_h, r0: 0, r1: 0 }) }
+    if !lay.sets.is_empty() {
+        level(mut lay, firsts)
+        for q in lay.rows { h = std.num.max(h, q.y + q.h) }
+    }
+    round_px(h + gap)
+}
+
+/// Whether the line is only `![alt](path)`.
+priv fn is_image(t: str, from: u64) -> bool {
+    if from + 1 >= t.len() || t.byte(from) != '!' || t.byte(from + 1) != '[' { return false }
+    if link_parts(t, from + 1) is .Some(p) { p.end == t.trim_end_view().len() } else { false }
+}
+
+/// Notes the picture of a line that is only `![alt](path)`.
+priv fn image_line(t: str, from: u64, mut lay: Lay) {
+    if !is_image(t, from) { return }
+    if link_parts(t, from + 1) is .Some(p) {
+        let s: view str = t[p.url..p.url_end]
+        lay.image = s.to_owned()
+    }
+}
+
+/// x of byte `col` on row `r`.
+pub fn x_at(host: u64, t: str, lay: Lay, r: u64, col: u64) -> f32 needs { ui.WindowHost } {
+    let row = lay.rows[r]
+    if r == 0 && col < row.a.to_u64() && lay.rows.len() > 0 { if mark_at(host, t, lay, col) is .Some(x) { return x } }
+    let best = row.x
+    for k in row.r0..row.r1 {
+        let run = lay.runs[k.to_u64()]
+        if col <= run.a.to_u64() { return if k == row.r0 { run.x } else { best } }
+        if col < run.b.to_u64() {
+            return run.x + run_xs(host, t, run, [col - run.a.to_u64()])[0]
+        }
+        best = run.x + run.w
+    }
+    best
+}
+
+/// x of a caret among the marks that stand left of the text.
+priv fn mark_at(host: u64, t: str, lay: Lay, col: u64) -> Option<f32> needs { ui.WindowHost } {
+    for k in lay.rows[lay.rows.len() - 1].r1.to_u64()..lay.runs.len() {
+        let run = lay.runs[k]
+        let a = run.a.to_u64()
+        if col >= run.b.to_u64() { continue }
+        if (run.style & S_LIST) != 0 {
+            if col < a {
+                // In the indentation, which is drawn narrower than it is typed.
+                let q = lay.block.quote.to_f32() * run.size * 1.25
+                if col < lay.block.lead { continue }
+                return .Some(q + (run.x - q) * (col - lay.block.lead).to_f32() / (a - lay.block.lead).to_f32())
+            }
+            // Bullets and boxes are drawn in place of their marks.
+            return .Some(if lay.block.kind == .Ordered { run.x + run_xs(host, t, run, [col - a])[0] } else { run.x })
+        }
+        if col >= a { return .Some(run.x + run_xs(host, t, run, [col - a])[0]) }
+        return .Some(run.x)
+    }
+    .None
+}
+
+/// The row holding byte `col`. At a wrap the caret belongs to the next row.
+pub fn row_of(lay: Lay, col: u64) -> u64 {
+    let hit: u64 = 0
+    for r in 0..lay.rows.len() {
+        if col >= lay.rows[r].a.to_u64() { hit = r }
+    }
+    hit
+}
+
+/// The byte nearest to `x` on row `r`.
+pub fn col_at(host: u64, t: str, lay: Lay, r: u64, x: f32) -> u64 needs { ui.WindowHost } {
+    let row = lay.rows[r]
+    if row.r0 == row.r1 { return row.a.to_u64() }
+    let last = r + 1 == lay.rows.len() || lay.table
+    for k in row.r0..row.r1 {
+        let run = lay.runs[k.to_u64()]
+        if x < run.x { return run.a.to_u64() }
+        if x < run.x + run.w {
+            let a = run.a.to_u64()
+            let b = run.b.to_u64()
+            let cuts: Vec<u64> = []
+            let j = a
+            while j < b {
+                j = std.num.min(std.text.next_grapheme(t, j), b)
+                cuts.push(j - a)
+            }
+            let xs = run_xs(host, t, run, cuts)
+            let prev: f32 = 0.0
+            let at = a
+            for c in 0..cuts.len() {
+                if run.x + (prev + xs[c]) / 2.0 > x { return at }
+                prev = xs[c]
+                at = a + cuts[c]
+            }
+            if !last && k + 1 == row.r1 && at == row.b.to_u64() { return std.text.prev_grapheme(t, at) }
+            return at
+        }
+    }
+    let e = row.b.to_u64()
+    if last { return if lay.table { lay.runs[(row.r1 - 1).to_u64()].b.to_u64() } else { e } }
+    if e > row.a.to_u64() { std.text.prev_grapheme(t, e) } else { e }
+}

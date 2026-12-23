@@ -1,0 +1,1267 @@
+/// One open document: its text, viewport, caret motion and editing commands.
+namespace writer
+
+@derive(Copy, Eq)
+pub enum FocusMode { Off, Sentence, Paragraph }
+
+@derive(Copy)
+pub struct Shown { pub line: u64, pub y: f32, pub slide: f32 = 0.0 }
+
+pub struct Ed {
+    pub doc: Doc = Doc {}
+    pub kit: Kit = Kit {}
+    pub look: Look = Look {}
+    /// First line in view and how far into it the view starts. Negative above the first line.
+    pub top: u64 = 0
+    pub off: f32 = -144.0
+    pub view_h: f32 = 600.0
+    pub shown: Vec<Shown> = []
+    pub focus: FocusMode = .Off
+    pub typewriter: bool = false
+    pub now_ns: u64 = 0
+    /// Uncommitted input-method text drawn at the caret.
+    pub compose: str = ""
+    /// Estimated content height, and the offset of the view in it.
+    pub tall: f32 = 0.0
+    pub above: f32 = 0.0
+    /// Code blocks slid sideways, and the text their line numbers are for.
+    pub slides: Vec<Slide> = []
+    pub slides_rev: u64 = 0
+    pub slides_born: u64 = 0
+    pub slides_lines: u64 = 0
+}
+
+/// Space above the first line.
+pub const PAD_TOP: f32 = 144.0
+/// Strips at the top and bottom that chrome floats over; the caret stays out of them.
+pub const EDGE_TOP: f32 = 72.0
+pub const EDGE_BOTTOM: f32 = 96.0
+
+/// Step kinds that merge while repeated.
+pub const K_TYPE: u8 = 1
+pub const K_ERASE: u8 = 2
+
+pub fn Ed.of(text: str) -> Ed { Ed { doc: Doc.from_text(text) } }
+
+pub fn Ed.head(e: Ed) -> Pos { e.doc.sels[e.doc.sels.len() - 1].head }
+
+pub fn Ed.is_active(e: Ed, line: u64) -> bool { e.doc.touches(line, line) }
+
+priv fn Ed.want(e: Ed, line: u64) -> Want {
+    let w = Want { active: !e.kit.touch.is_empty() }
+    if e.focus == .Sentence && e.head().line == line {
+        let (a, b) = sentence_at(e.doc.lines[line].text, e.head().col)
+        w.focus_a = a
+        w.focus_b = b
+    }
+    w
+}
+
+/// Lays out line `i` as it will be drawn and returns its height.
+pub fn Ed.lay(mut e: Ed, i: u64) -> f32 needs { ui.WindowHost, Native } {
+    e.doc.touched_on(i, mut e.kit.touch)
+    let w = e.want(i)
+    let lk = e.look
+    lay_line(mut e.doc, mut e.kit, lk, i, w)
+}
+
+/// Height of a line, guessed until it has been laid out.
+pub fn Ed.height(e: Ed, i: u64) -> f32 {
+    let l: view Line = e.doc.lines[i]
+    if l.h > 0.0 { return l.h }
+    let rows = (l.text.len().to_f32() * e.look.size * 0.48 / e.look.width).to_u64() + 1
+    rows.to_f32() * round_px(e.look.size * e.look.lead)
+}
+
+/// Settles the scroll position and lays out everything in view.
+pub fn Ed.settle(mut e: Ed) needs { ui.WindowHost, Native } {
+    let n = e.doc.lines.len()
+    e.doc.apart = e.doc.in_order()
+    e.sweep()
+    if e.top >= n {
+        e.top = n - 1
+        e.off = 0.0
+    }
+    while e.off < 0.0 && e.top > 0 {
+        e.top -= 1
+        e.off += e.lay(e.top)
+    }
+    if e.top == 0 && e.off < 0.0 - PAD_TOP { e.off = 0.0 - PAD_TOP }
+    loop {
+        let h = e.lay(e.top)
+        if e.off < h || e.top + 1 >= n { break }
+        e.off -= h
+        e.top += 1
+    }
+    // The last line may rise to the middle of the view, no further.
+    let y = 0.0 - e.off
+    let i = e.top
+    while i < n && y < e.view_h {
+        y += e.lay(i)
+        i += 1
+    }
+    let floor = e.view_h * 0.5
+    if i == n && y < floor && !(e.top == 0 && e.off <= 0.0 - PAD_TOP) {
+        e.off -= floor - y
+        while e.off < 0.0 && e.top > 0 {
+            e.top -= 1
+            e.off += e.lay(e.top)
+        }
+        if e.top == 0 && e.off < 0.0 - PAD_TOP { e.off = 0.0 - PAD_TOP }
+    }
+    e.carry_slides()
+    e.shown.clear()
+    y = 0.0 - e.off
+    i = e.top
+    while i < n && y < e.view_h {
+        e.shown.push(Shown { line: i, y, slide: e.slide_on(i) })
+        y += e.lay(i)
+        i += 1
+    }
+    e.measure()
+}
+
+/// Lines around the view that keep their layouts.
+const NEAR: u64 = 300
+
+/// Drops layouts far from the view, a part of the document at a time.
+priv fn Ed.sweep(mut e: Ed) {
+    if e.kit.made < NEAR { return }
+    let n = e.doc.lines.len()
+    let i = e.kit.swept
+    let stop = std.num.min(i + n / 32 + 64, n)
+    while i < stop {
+        if i + NEAR < e.top || i > e.top + NEAR * 2 { e.doc.lines[i].lay = .None }
+        i += 1
+    }
+    e.kit.swept = i
+    if i >= n {
+        e.kit.swept = 0
+        e.kit.made = 0
+    }
+}
+
+/// Sums the line heights, adding up again only the spans where one changed.
+priv fn Ed.measure(mut e: Ed) {
+    let n = e.doc.lines.len()
+    if e.doc.span_epoch != e.look.epoch {
+        e.doc.span_epoch = e.look.epoch
+        e.doc.spans.clear()
+    }
+    while e.doc.spans.len() * SPAN < n { e.doc.spans.push(-1.0) }
+    let total: f32 = PAD_TOP
+    for k in 0..e.doc.spans.len() {
+        if e.doc.spans[k] < 0.0 {
+            let h: f32 = 0.0
+            for i in (k * SPAN)..std.num.min((k + 1) * SPAN, n) { h += e.height(i) }
+            e.doc.spans[k] = h
+        }
+        if k == e.top / SPAN {
+            e.above = total + e.off
+            for i in (k * SPAN)..e.top { e.above += e.height(i) }
+        }
+        total += e.doc.spans[k]
+    }
+    e.tall = total
+}
+
+pub fn Ed.scroll_by(mut e: Ed, dy: f32) needs { ui.WindowHost, Native } {
+    e.off += dy
+    e.settle()
+}
+
+/// Estimated content height and the offset of the view in it, for the scrollbar.
+pub fn Ed.extent(e: Ed) -> (f32, f32) { (e.tall + e.view_h * 0.5, e.above) }
+
+/// Scrolls so the view starts at `y` of the estimated content.
+pub fn Ed.scroll_to(mut e: Ed, y: f32) needs { ui.WindowHost, Native } {
+    let t: f32 = PAD_TOP
+    let i: u64 = 0
+    while i + 1 < e.doc.lines.len() && t + e.height(i) <= y {
+        t += e.height(i)
+        i += 1
+    }
+    e.top = i
+    e.off = y - t
+    e.settle()
+}
+
+/// Brings the caret into view, centered while typewriter scrolling is on.
+pub fn Ed.reveal(mut e: Ed) needs { ui.WindowHost, Native } {
+    let p = e.head()
+    // An edit may have removed the lines the view started at.
+    if e.top >= e.doc.lines.len() {
+        e.top = e.doc.lines.len() - 1
+        e.off = 0.0
+    }
+    let _ = e.lay(p.line)
+    e.reveal_x(p)
+    let r = e.row_at(p)
+    let (ry, rh) = e.row_box(p.line, r)
+    let near = false
+    // y of the caret line in the view, walking from the top when it is close.
+    let y: f32 = 0.0 - e.off
+    if p.line >= e.top && p.line - e.top < 400 {
+        near = true
+        for i in e.top..p.line { y += e.lay(i) }
+    } else if p.line < e.top && e.top - p.line < 400 {
+        near = true
+        for i in p.line..e.top { y -= e.lay(i) }
+    }
+    if !near {
+        e.top = p.line
+        e.off = ry - e.view_h * 0.4
+        e.settle()
+        return
+    }
+    let top = y + ry
+    if e.typewriter {
+        e.off += top + rh / 2.0 - e.view_h * 0.45
+    } else {
+        let m = std.num.min(rh * 1.5, e.view_h * 0.25)
+        let hi = m + EDGE_TOP
+        let lo = e.view_h - m - EDGE_BOTTOM
+        if top < hi { e.off -= hi - top } else if top + rh > lo { e.off += top + rh - lo }
+    }
+    e.settle()
+}
+
+pub fn Ed.row_at(e: Ed, p: Pos) -> u64 {
+    if e.doc.lines[p.line].lay is .Some(l) { row_of(l.view(), p.col) } else { 0 }
+}
+
+pub fn Ed.row_box(e: Ed, line: u64, r: u64) -> (f32, f32) {
+    if e.doc.lines[line].lay is .Some(l) {
+        let row = l.view().rows[r]
+        (row.y, row.h)
+    } else { (0.0, 24.0) }
+}
+
+/// x of the caret from the left edge of the column.
+pub fn Ed.caret_x(e: Ed, p: Pos, r: u64) -> f32 needs { ui.WindowHost } {
+    if e.doc.lines[p.line].lay is .Some(l) { x_at(e.look.host, e.doc.lines[p.line].text, l.view(), r, p.col) - e.slid(p.line) } else { 0.0 }
+}
+
+fn Ed.rows(e: Ed, line: u64) -> u64 {
+    if e.doc.lines[line].lay is .Some(l) { l.view().rows.len() } else { 1 }
+}
+
+priv fn Ed.pick(e: Ed, line: u64, r: u64, x: f32) -> Pos needs { ui.WindowHost } {
+    if e.doc.lines[line].lay is .Some(l) {
+        return e.doc.clamp(pos(line, col_at(e.look.host, e.doc.lines[line].text, l.view(), r, x)))
+    }
+    pos(line, 0)
+}
+
+/// The position under a point of the view; `x` is from the column's left edge.
+pub fn Ed.hit(e: Ed, x: f32, y: f32) -> Pos needs { ui.WindowHost } {
+    // Nothing is on screen yet, so there is nothing to hit.
+    if e.shown.is_empty() { return e.head() }
+    if y < e.shown[0].y { return pos(e.shown[0].line, 0) }
+    for s in e.shown {
+        let h = e.doc.lines[s.line].h
+        if y >= s.y + h { continue }
+        if e.doc.lines[s.line].lay is .Some(b) {
+            let l: view Lay = b.view()
+            let best: u64 = 0
+            for r in 0..l.rows.len() {
+                let row = l.rows[r]
+                if y - s.y >= row.y && (row.y > l.rows[best].y || x >= row.x) { best = r }
+            }
+            return e.pick(s.line, best, x + s.slide)
+        }
+    }
+    let last = e.shown[e.shown.len() - 1].line
+    pos(last, e.doc.lines[last].text.len())
+}
+
+// ---- Motion
+
+@derive(Copy, Eq)
+pub enum Move { Left, Right, WordLeft, WordRight, Up, Down, LineStart, LineEnd, DocStart, DocEnd, PageUp, PageDown }
+
+/// `'` or `’` with a letter after it, as in "don't".
+priv fn is_apostrophe(t: str, i: u64) -> bool {
+    let k: u64 = if t.byte(i) == '\'' { 1 } else if t.byte(i) == 0xE2 && t.byte(i + 1) == 0x80 && t.byte(i + 2) == 0x99 { 3 } else { return false }
+    i + k < t.len() && class_at(t, i + k) == .Word
+}
+
+/// End of the run of one class that starts at `i`.
+priv fn run_end(t: str, from: u64) -> u64 {
+    let i = from
+    if i >= t.len() { return i }
+    let c = class_at(t, i)
+    while i < t.len() {
+        let k = class_at(t, i)
+        if k != c && k != .Joined && !(c == .Word && is_apostrophe(t, i)) { break }
+        i += char_len(t.byte(i))
+    }
+    i
+}
+
+/// Start of the run of one class that ends at `to`.
+priv fn run_start(t: str, to: u64) -> u64 {
+    let i = to
+    let c: Option<Class> = .None
+    while i > 0 {
+        let j = char_before(t, i)
+        let k = class_at(t, j)
+        if k != .Joined {
+            if c is .Some(x) {
+                if k != x && !(x == .Word && is_apostrophe(t, j)) { break }
+            } else { c = .Some(k) }
+        }
+        i = j
+    }
+    // Never between a character and what is joined to it.
+    while i < to && class_at(t, i) == .Joined { i += char_len(t.byte(i)) }
+    i
+}
+
+priv fn is_gap(c: Class) -> bool { c == .Space || c == .Mark || c == .Joined }
+
+pub fn word_left(t: str, col: u64) -> u64 {
+    let i = col
+    while i > 0 {
+        let j = char_before(t, i)
+        if !is_gap(class_at(t, j)) { break }
+        i = j
+    }
+    // What was skipped may be joined to the word: "e" and its accent.
+    while i < col && class_at(t, i) == .Joined { i += char_len(t.byte(i)) }
+    if i == 0 { 0 } else { run_start(t, i) }
+}
+
+pub fn word_right(t: str, col: u64) -> u64 {
+    let i = col
+    while i < t.len() && is_gap(class_at(t, i)) { i += char_len(t.byte(i)) }
+    run_end(t, i)
+}
+
+/// The word around `col`, empty between words.
+pub fn word_at(t: str, col: u64) -> (u64, u64) {
+    let a = col
+    let b = col
+    if col > 0 {
+        let s = run_start(t, col)
+        if s < col && !is_gap(class_at(t, s)) && run_end(t, s) >= col { a = s }
+    }
+    if a < col { b = std.num.max(run_end(t, a), col) }
+    else if col < t.len() && !is_gap(class_at(t, col)) { b = run_end(t, col) }
+    (a, b)
+}
+
+pub fn Ed.go(mut e: Ed, m: Move, extend: bool) needs { ui.WindowHost, Native } {
+    for k in 0..e.doc.sels.len() {
+        let s = e.doc.sels[k]
+        let p = s.head
+        let goal: f32 = -1.0
+        let t: view str = e.doc.lines[p.line].text
+        let q = p
+        match m {
+            .Left => {
+                q = if !extend && !s.is_caret() { s.lo() } else if p.col > 0 { pos(p.line, std.text.prev_grapheme(t, p.col)) } else if p.line > 0 { pos(p.line - 1, e.doc.lines[p.line - 1].text.len()) } else { p }
+            }
+            .Right => {
+                q = if !extend && !s.is_caret() { s.hi() } else if p.col < t.len() { pos(p.line, std.text.next_grapheme(t, p.col)) } else if p.line + 1 < e.doc.lines.len() { pos(p.line + 1, 0) } else { p }
+            }
+            .WordLeft => { q = if p.col > 0 { pos(p.line, word_left(t, p.col)) } else if p.line > 0 { pos(p.line - 1, e.doc.lines[p.line - 1].text.len()) } else { p } }
+            .WordRight => { q = if p.col < t.len() { pos(p.line, word_right(t, p.col)) } else if p.line + 1 < e.doc.lines.len() { pos(p.line + 1, 0) } else { p } }
+            .LineStart => {
+                let _ = e.lay(p.line)
+                let a = e.row_start(p)
+                let b = classify(e.doc.lines[p.line].state, e.doc.lines[p.line].text).body
+                if b < e.doc.lines[p.line].text.len() && class_at(e.doc.lines[p.line].text, b) == .Joined { b = 0 }
+                // First press stops at the text, the second at the very start of the line.
+                q = if a == 0 && b > 0 && p.col != b { pos(p.line, b) } else { pos(p.line, a) }
+            }
+            .LineEnd => {
+                let _ = e.lay(p.line)
+                q = e.pick(p.line, e.row_at(p), 1.0e9)
+            }
+            .DocStart => { q = Pos {} }
+            .DocEnd => { q = e.doc.end() }
+            .Up | .Down | .PageUp | .PageDown => {
+                let _ = e.lay(p.line)
+                goal = if s.goal >= 0.0 { s.goal } else { e.caret_x(p, e.row_at(p)) + e.slid(p.line) }
+                let steps: u64 = if m is .Up | .Down { 1 } else { (e.view_h * 0.9 / round_px(e.look.size * e.look.lead)).to_u64() }
+                for _ in 0..steps { q = e.step_row(q, m is .Down | .PageDown, goal) }
+            }
+        }
+        if m is .Left | .Right | .WordLeft | .WordRight { q = e.past_mark(q, q < p) }
+        e.doc.sels[k] = Sel { anchor: if extend { s.anchor } else { q }, head: q, goal }
+    }
+    merge_sels(mut e.doc)
+    e.reveal()
+}
+
+/// A bullet or box is one thing on screen, so the caret steps over what it is typed as.
+priv fn Ed.past_mark(e: Ed, p: Pos, back: bool) -> Pos {
+    if p.col == 0 || e.doc.lines[p.line].state != 0 { return p }
+    let b = classify(0, e.doc.lines[p.line].text)
+    if !(b.kind is .Bullet | .Task) || p.col <= b.mark || p.col >= b.body { return p }
+    pos(p.line, if back { b.mark } else { b.body })
+}
+
+priv fn Ed.row_start(e: Ed, p: Pos) -> u64 {
+    if e.doc.lines[p.line].lay is .Some(l) { l.view().rows[e.row_at(p)].a.to_u64() } else { 0 }
+}
+
+/// One visual row up or down, keeping the horizontal goal.
+priv fn Ed.step_row(mut e: Ed, p: Pos, down: bool, goal: f32) -> Pos needs { ui.WindowHost, Native } {
+    let _ = e.lay(p.line)
+    let r = e.row_at(p)
+    if down {
+        if r + 1 < e.rows(p.line) { return e.pick(p.line, r + 1, goal) }
+        if p.line + 1 >= e.doc.lines.len() { return e.doc.end() }
+        let _ = e.lay(p.line + 1)
+        return e.pick(p.line + 1, 0, goal)
+    }
+    if r > 0 { return e.pick(p.line, r - 1, goal) }
+    if p.line == 0 { return Pos {} }
+    let _ = e.lay(p.line - 1)
+    e.pick(p.line - 1, e.rows(p.line - 1) - 1, goal)
+}
+
+// ---- Editing
+
+/// Replaces every selection with `text`.
+pub fn Ed.insert(mut e: Ed, text: str, kind: u8) {
+    e.doc.begin(kind, e.now_ns)
+    e.doc.edit_sels(text)
+    e.doc.commit()
+}
+
+priv fn closer(c: str) -> str {
+    if c == "(" { ")" } else if c == "[" { "]" } else if c == "{" { "}" } else if c == "`" { "`" } else if c == "\"" { "\"" } else if c == "*" { "*" } else if c == "_" { "_" } else { "" }
+}
+
+/// True when the closer after the caret already ends a pair that is open there.
+priv fn closes_pair(t: str, col: u64, c: u8) -> bool {
+    if c == '`' {
+        let ticks: u64 = 0
+        for i in 0..col { if t.byte(i) == c { ticks += 1 } }
+        return ticks % 2 == 1
+    }
+    let o: u8 = if c == ')' { '(' } else if c == ']' { '[' } else { return false }
+    // Open pairs before the caret, and closers still to come after it.
+    let open: u64 = 0
+    for i in 0..col { if t.byte(i) == o { open += 1 } else if t.byte(i) == c && open > 0 { open -= 1 } }
+    let due: u64 = 0
+    let inner: u64 = 0
+    for i in col..t.len() {
+        if t.byte(i) == o { inner += 1 }
+        else if t.byte(i) == c { if inner > 0 { inner -= 1 } else { due += 1 } }
+    }
+    open > 0 && due >= open
+}
+
+/// Puts `t` in place of the `n` UTF-16 units before the caret, for an accent picked from a popup.
+pub fn Ed.accent(mut e: Ed, n: u64, t: str) {
+    let p = e.head()
+    let u: view str = e.doc.lines[p.line].text
+    let a = p.col
+    let left = n
+    while a > 0 && left > 0 {
+        a = char_before(u, a)
+        left -= std.num.min(left, if u.byte(a) >= 0xF0 { 2 } else { 1 })
+    }
+    e.doc.sels = [Sel { anchor: pos(p.line, a), head: p }]
+    e.insert(t, 0)
+}
+
+/// Swaps the characters around the caret.
+pub fn Ed.transpose(mut e: Ed) {
+    let p = e.head()
+    let t: view str = e.doc.lines[p.line].text
+    if p.col == 0 || t.is_empty() { return }
+    let mid = if p.col == t.len() { std.text.prev_grapheme(t, p.col) } else { p.col }
+    if mid == 0 { return }
+    let a = std.text.prev_grapheme(t, mid)
+    let b = std.text.next_grapheme(t, mid)
+    let swapped: str = "${t[mid..b]}${t[a..mid]}"
+    e.doc.begin(0, e.now_ns)
+    let _ = e.doc.edit(pos(p.line, a), pos(p.line, b), swapped)
+    e.doc.sels = [Sel.at(pos(p.line, b))]
+    e.doc.commit()
+}
+
+/// Typed text: wraps a selection in a pair and steps over a closer already there.
+pub fn Ed.typed(mut e: Ed, text: str) {
+    let close = closer(text)
+    if !close.is_empty() && e.doc.sels.len() == 1 && !e.doc.sels[0].is_caret() && text != "\"" {
+        e.wrap(text, close)
+        return
+    }
+    if e.doc.sels.len() == 1 && e.doc.sels[0].is_caret() && text.len() == 1 {
+        let p = e.head()
+        let t: view str = e.doc.lines[p.line].text
+        let next: u8 = if p.col < t.len() { t.byte(p.col) } else { 0 }
+        let c = text.byte(0)
+        if next == c && closes_pair(t, p.col, c) {
+            e.doc.sels[0] = Sel.at(pos(p.line, p.col + 1))
+            return
+        }
+        let plain_after = next == 0 || next == ' ' || next == ')' || next == ']'
+        if (c == '(' || c == '[' || (c == '`' && (p.col == 0 || t.byte(p.col - 1) != '`'))) && plain_after {
+            e.doc.begin(0, e.now_ns)
+            let pair: str = text.clone()
+            pair.push(close)
+            let _ = e.doc.edit(p, p, pair)
+            e.doc.sels[0] = Sel.at(pos(p.line, p.col + 1))
+            e.doc.commit()
+            return
+        }
+    }
+    e.insert(text, if text == " " { 0 } else { K_TYPE })
+}
+
+/// Puts `open` and `close` around each selection, keeping it selected.
+pub fn Ed.wrap(mut e: Ed, open: str, close: str) {
+    e.doc.begin(0, e.now_ns)
+    for k in 0..e.doc.sels.len() {
+        let s = e.doc.sels[k]
+        let a = s.lo()
+        let b = s.hi()
+        let _ = e.doc.edit(b, b, close)
+        let _ = e.doc.edit(a, a, open)
+        let hi = if b.line == a.line { pos(b.line, b.col + open.len()) } else { b }
+        e.doc.sels[k] = Sel { anchor: pos(a.line, a.col + open.len()), head: hi }
+    }
+    e.doc.commit()
+}
+
+/// True when the bytes of `mark` stand at `i`. Safe at any byte offset.
+pub fn has_at(t: str, i: u64, mark: str) -> bool {
+    if i + mark.len() > t.len() { return false }
+    for k in 0..mark.len() { if t.byte(i + k) != mark.byte(k) { return false } }
+    true
+}
+
+/// The style a mark gives.
+priv fn style_of(mark: str) -> u32 { if mark == "**" { S_BOLD } else if mark == "*" { S_ITALIC } else if mark == "~~" { S_STRIKE } else { S_CODE } }
+
+/// The innermost construct of one style around `a..b` of a line. A caret before the first mark is outside.
+priv fn pair_over(ps: Vec<Pair>, a: u64, b: u64, style: u32) -> Option<Pair> {
+    let hit: Option<Pair> = .None
+    for p in ps {
+        if (p.style & style) != style || p.b.to_u64() < b || p.a.to_u64() > a || (a == b && p.a.to_u64() == a) { continue }
+        if hit is .Some(h) && h.a > p.a { continue }
+        hit = .Some(p)
+    }
+    hit
+}
+
+priv fn Ed.pairs_on(e: Ed, line: u64) -> Vec<Pair> {
+    let ps: Vec<Pair> = []
+    let l: view Line = e.doc.lines[line]
+    let f: Vec<u32> = std.Vec.filled(l.text.len(), 0)
+    inline_pairs(l.text, classify(l.state, l.text).body, mut f, mut ps)
+    ps
+}
+
+/// What an inline style applies to: the selected part of each line, without list marks and outer spaces.
+priv fn Ed.stretches(e: Ed, s: Sel) -> Vec<(Pos, u64)> {
+    let out: Vec<(Pos, u64)> = []
+    for i in s.lo().line..=s.hi().line {
+        let l: view Line = e.doc.lines[i]
+        let t: view str = l.text
+        let c = classify(l.state, t)
+        if s.lo().line != s.hi().line && (l.state != 0 || (c.kind is .Rule | .Fence)) { continue }
+        let a = if i == s.lo().line { s.lo().col } else { 0 }
+        let b = if i == s.hi().line { s.hi().col } else { t.len() }
+        if a < c.body && b > c.body { a = c.body }
+        while a < b && (t.byte(a) == ' ' || t.byte(a) == '\t') { a += 1 }
+        while b > a && (t.byte(b - 1) == ' ' || t.byte(b - 1) == '\t') { b -= 1 }
+        if b > a { out.push((pos(i, a), b)) }
+    }
+    out
+}
+
+/// Adds or removes an inline style around each selection, or the word at the caret. Inside a stretch
+/// that has the style, its marks go.
+pub fn Ed.toggle(mut e: Ed, mark: str) {
+    let m = mark.len()
+    let style = style_of(mark)
+    e.doc.begin(0, e.now_ns)
+    // End of the last styled range, so two carets in one word count once.
+    let done: Option<Pos> = .None
+    for k in 0..e.doc.sels.len() {
+        let s = e.doc.sels[k]
+        if done is .Some(p) && s.lo() <= p { continue }
+        if s.is_caret() {
+            let at = s.head
+            if pair_over(e.pairs_on(at.line), at.col, at.col, style) is .Some(p) {
+                e.unwrap(at.line, p)
+                done = .Some(e.doc.sels[k].head)
+                continue
+            }
+            let (a, b) = word_at(e.doc.lines[at.line].text, at.col)
+            if e.unwrap_plain(at.line, a, b, mark) {
+                done = .Some(pos(at.line, b - m))
+                continue
+            }
+            e.wrap_range(at.line, a, b, mark, style)
+            // The word stays selected; between new marks there is only a caret.
+            e.doc.sels[k] = Sel { anchor: pos(at.line, a + m), head: pos(at.line, b + m) }
+            done = .Some(pos(at.line, b + m * 2))
+            continue
+        }
+        let parts = e.stretches(s)
+        if parts.is_empty() { continue }
+        let all = true
+        for (p, b) in parts { if pair_over(e.pairs_on(p.line), p.col, b, style) is .None { all = false } }
+        if !all && parts.len() == 1 && e.unwrap_plain(parts[0].0.line, parts[0].0.col, parts[0].1, mark) {
+            done = .Some(e.doc.sels[k].hi())
+            continue
+        }
+        let from = pos(0, 0)
+        let to = pos(0, 0)
+        for i in 0..parts.len() {
+            let (p, b) = parts[i]
+            let had = pair_over(e.pairs_on(p.line), p.col, b, style)
+            let lo = p.col
+            let hi = b
+            if had is .Some(q) {
+                if all {
+                    e.unwrap(p.line, q)
+                    let w = (q.m1 - q.m0).to_u64()
+                    lo = std.num.max(p.col, q.m1.to_u64()) - w
+                    hi = std.num.max(std.num.min(b, q.n0.to_u64()), lo + w) - w
+                }
+            } else {
+                hi = e.wrap_range(p.line, p.col, b, mark, style) + m
+                lo += m
+            }
+            if i == 0 { from = pos(p.line, lo) }
+            to = pos(p.line, hi)
+        }
+        e.doc.sels[k] = if s.head < s.anchor { Sel { anchor: to, head: from } } else { Sel { anchor: from, head: to } }
+        done = .Some(pos(to.line, to.col + m))
+    }
+    e.doc.commit()
+}
+
+/// Takes the marks of a construct away.
+priv fn Ed.unwrap(mut e: Ed, line: u64, p: Pair) {
+    let _ = e.doc.edit(pos(line, p.n0.to_u64()), pos(line, p.n1.to_u64()), "")
+    let _ = e.doc.edit(pos(line, p.m0.to_u64()), pos(line, p.m1.to_u64()), "")
+}
+
+/// Takes marks right around `a..b` away though they style nothing, as around no text at all.
+priv fn Ed.unwrap_plain(mut e: Ed, line: u64, a: u64, b: u64, mark: str) -> bool {
+    let m = mark.len()
+    let t: view str = e.doc.lines[line].text
+    if a < m || !has_at(t, a - m, mark) || !has_at(t, b, mark) { return false }
+    // One star of two is not a mark of its own.
+    if m == 1 && a >= 2 && has_at(t, a - 2, mark) && !(a >= 3 && has_at(t, a - 3, mark)) { return false }
+    let _ = e.doc.edit(pos(line, b), pos(line, b + m), "")
+    let _ = e.doc.edit(pos(line, a - m), pos(line, a), "")
+    true
+}
+
+/// Puts marks around `a..b`, in place of the same marks inside it. Returns where the text ended up
+/// ending, not counting the mark before it.
+priv fn Ed.wrap_range(mut e: Ed, line: u64, a: u64, b: u64, mark: str, style: u32) -> u64 {
+    let end = b
+    if b > a {
+        let cuts: Vec<(u64, u64)> = []
+        for p in e.pairs_on(line) {
+            if p.style != style || p.a.to_u64() < a || p.b.to_u64() > b { continue }
+            cuts.push((p.m0.to_u64(), p.m1.to_u64()))
+            cuts.push((p.n0.to_u64(), p.n1.to_u64()))
+        }
+        cuts.sort_by { (x: (u64, u64), y: (u64, u64)) -> Ordering => y.0.cmp(x.0) }
+        for (x, y) in cuts {
+            let _ = e.doc.edit(pos(line, x), pos(line, y), "")
+            end -= y - x
+        }
+    }
+    let _ = e.doc.edit(pos(line, end), pos(line, end), mark)
+    let _ = e.doc.edit(pos(line, a), pos(line, a), mark)
+    end
+}
+
+/// Turns the selection into a link and selects the address to type over. In a link, selects its address.
+pub fn Ed.link(mut e: Ed) {
+    let s = e.doc.sels[0]
+    let line = s.lo().line
+    if s.hi().line != line { return }
+    e.doc.sels = [s]
+    if pair_over(e.pairs_on(line), s.lo().col, s.hi().col, S_LINK) is .Some(p) {
+        if p.style == S_LINK && link_parts(e.doc.lines[line].text, p.m1.to_u64() - 1) is .Some(l) { e.doc.sels[0] = Sel { anchor: pos(line, l.url), head: pos(line, l.url_end) } }
+        return
+    }
+    let label = e.doc.text_in(s.lo(), s.hi())
+    e.doc.begin(0, e.now_ns)
+    let _ = e.doc.edit(s.lo(), s.hi(), "[$label](url)")
+    let c = s.lo().col + label.len() + 3
+    e.doc.sels[0] = Sel { anchor: pos(line, c), head: pos(line, c + 3) }
+    e.doc.commit()
+}
+
+/// Erases each selection, or from the caret to where `to` moves it.
+pub fn Ed.erase(mut e: Ed, to: Move) needs { ui.WindowHost, Native } {
+    if to is .Left && e.doc.sels.len() == 1 && e.doc.sels[0].is_caret() && e.unmark_line() { return }
+    e.doc.begin(if to is .Left { K_ERASE } else { 0 }, e.now_ns)
+    for k in 0..e.doc.sels.len() {
+        let s = e.doc.sels[k]
+        let a = s.lo()
+        let b = s.hi()
+        if s.is_caret() {
+            let t: view str = e.doc.lines[a.line].text
+            match to {
+                .Left => {
+                    if a.col == 0 {
+                        if a.line > 0 { a = pos(a.line - 1, e.doc.lines[a.line - 1].text.len()) }
+                    } else {
+                        a.col = std.text.prev_grapheme(t, a.col)
+                        // An empty pair goes together.
+                        let c = t.byte(a.col)
+                        if b.col < t.len() && ((c == '(' && t.byte(b.col) == ')') || (c == '[' && t.byte(b.col) == ']') || (c == '`' && t.byte(b.col) == '`' && closes_pair(t, b.col, c))) { b.col += 1 }
+                    }
+                }
+                .Right => {
+                    if b.col == t.len() {
+                        if b.line + 1 < e.doc.lines.len() { b = pos(b.line + 1, 0) }
+                    } else { b.col = std.text.next_grapheme(t, b.col) }
+                }
+                .WordLeft => { a = if a.col == 0 && a.line > 0 { pos(a.line - 1, e.doc.lines[a.line - 1].text.len()) } else { pos(a.line, word_left(t, a.col)) } }
+                .WordRight => { b = if b.col == t.len() && b.line + 1 < e.doc.lines.len() { pos(b.line + 1, 0) } else { pos(b.line, word_right(t, b.col)) } }
+                .LineStart => {
+                    // Up to the start of the row on screen; from there, one character back.
+                    let _ = e.lay(a.line)
+                    let r = e.row_start(a)
+                    let u: view str = e.doc.lines[a.line].text
+                    a = if r < a.col { pos(a.line, r) } else if a.col > 0 { pos(a.line, std.text.prev_grapheme(u, a.col)) } else if a.line > 0 { pos(a.line - 1, e.doc.lines[a.line - 1].text.len()) } else { a }
+                }
+                _ => { b = if b.col == t.len() && b.line + 1 < e.doc.lines.len() { pos(b.line + 1, 0) } else { pos(b.line, t.len()) } }
+            }
+        }
+        if a != b {
+            let p = e.doc.edit(a, b, "")
+            e.doc.sels[k] = Sel.at(p)
+        }
+    }
+    e.doc.commit()
+}
+
+/// Return: continues lists and quotes, and ends them on an empty item.
+pub fn Ed.enter(mut e: Ed) {
+    if e.doc.sels.len() > 1 {
+        e.insert("\n", 0)
+        return
+    }
+    let s = e.doc.sels[0]
+    let p = s.lo()
+    let line: view Line = e.doc.lines[p.line]
+    let t: view str = line.text
+    let b = classify(line.state, t)
+    let list = b.kind is .Bullet | .Ordered | .Task
+    if (!list && b.quote == 0) || p.col < b.body {
+        let ws: u64 = 0
+        while ws < p.col && (t.byte(ws) == ' ' || t.byte(ws) == '\t') { ws += 1 }
+        // Return twice leaves the indentation.
+        if line.state == 0 && ws > 0 && ws == t.len() && s.is_caret() && p.line > 0 && e.doc.lines[p.line - 1].text.trim_view().is_empty() {
+            e.doc.begin(0, e.now_ns)
+            let _ = e.doc.edit(pos(p.line, 0), p, "")
+            e.doc.commit()
+            return
+        }
+        let nl: str = "\n"
+        nl.push(t[..ws])
+        e.insert(nl, 0)
+        return
+    }
+    if b.body >= t.trim_end_view().len() && s.is_caret() {
+        // An empty item: step out one level, or drop the marker.
+        if list && b.mark > b.lead {
+            e.nest(true)
+            return
+        }
+        e.doc.begin(0, e.now_ns)
+        let _ = e.doc.edit(pos(p.line, if list { b.mark } else { last_quote(t, b) }), pos(p.line, t.len()), "")
+        e.doc.commit()
+        return
+    }
+    let lead: view str = t[..b.mark]
+    let nl: str = "\n"
+    nl.push(lead)
+    if b.kind == .Task {
+        let m: view str = t[b.mark..b.mark + 2]
+        nl.push(m)
+        nl.push("[ ] ")
+    } else if b.kind == .Bullet {
+        let m: view str = t[b.mark..b.body]
+        nl.push(m)
+    } else if b.kind == .Ordered {
+        let num: view str = t[b.mark..b.body - 2]
+        let v = std.num.parse_u64(num) ?? 1
+        let m: view str = t[b.body - 2..b.body]
+        nl.push_u64(v + 1)
+        nl.push(m)
+    }
+    e.doc.begin(0, e.now_ns)
+    let at = e.doc.edit(s.lo(), s.hi(), nl)
+    if b.kind == .Ordered { e.renumber(at.line) }
+    e.doc.sels[0] = Sel.at(at)
+    e.doc.commit()
+}
+
+/// Where the innermost `>` of a quoted line starts.
+priv fn last_quote(t: str, b: Block) -> u64 {
+    let i = b.lead
+    while i > 0 && t.byte(i - 1) != '>' { i -= 1 }
+    if i == 0 { 0 } else { i - 1 }
+}
+
+/// Backspace at the start of an item or quote takes its marker away. Before a nested item's marker it
+/// steps out one level. False when the caret is anywhere else.
+priv fn Ed.unmark_line(mut e: Ed) -> bool {
+    let p = e.doc.sels[0].head
+    let t = e.doc.lines[p.line].text.clone()
+    let b = classify(e.doc.lines[p.line].state, t)
+    let list = b.kind is .Bullet | .Ordered | .Task
+    if e.doc.lines[p.line].state != 0 || p.col == 0 { return false }
+    if list && p.col == b.mark && b.mark > b.lead {
+        e.nest(true)
+        return true
+    }
+    if p.col != b.body || (!list && (b.quote == 0 || p.col != b.lead)) { return false }
+    e.doc.begin(0, e.now_ns)
+    if list {
+        // The text goes where the parent's marker stands, still under it.
+        let up: str = if e.parent_of(p.line) is .Some(q) { e.indent_of(q) } else { "" }
+        let _ = e.doc.edit(pos(p.line, b.lead), pos(p.line, b.body), up)
+    } else {
+        let _ = e.doc.edit(pos(p.line, last_quote(t, b)), p, "")
+    }
+    e.doc.commit()
+    true
+}
+
+// ---- Nesting
+
+/// Columns from byte `a` to byte `b`, a tab reaching the next multiple of four.
+priv fn columns(t: str, a: u64, b: u64) -> u64 {
+    let c: u64 = 0
+    for i in a..b { c += if t.byte(i) == '\t' { 4 - c % 4 } else { 1 } }
+    c
+}
+
+/// Indent and content column of the list item on a line.
+@derive(Copy)
+priv struct Nested { at: u64, text: u64, quote: u8 }
+
+priv fn Ed.item(e: Ed, i: u64) -> Option<Nested> {
+    let t: view str = e.doc.lines[i].text
+    let b = classify(e.doc.lines[i].state, t)
+    if !(b.kind is .Bullet | .Ordered | .Task) { return .None }
+    let at = columns(t, b.lead, b.mark)
+    let w: u64 = if b.kind == .Task { 2 } else { b.body - b.mark }
+    .Some(Nested { at, text: at + (if w > 5 { 2 } else { w }), quote: b.quote })
+}
+
+priv fn Ed.indent_of(e: Ed, i: u64) -> str {
+    let b = classify(e.doc.lines[i].state, e.doc.lines[i].text)
+    let s: view str = e.doc.lines[i].text[b.lead..b.mark]
+    s.to_owned()
+}
+
+/// Walks up from line `i` to its parent item, or the sibling before it when `sibling` is set.
+priv fn Ed.above(e: Ed, i: u64, at: u64, quote: u8, sibling: bool) -> Option<u64> {
+    let k = i
+    while k > 0 {
+        k -= 1
+        let t: view str = e.doc.lines[k].text
+        if e.item(k) is .Some(m) {
+            if m.quote != quote { return .None }
+            if at >= m.text { return if sibling { .None } else { .Some(k) } }
+            if sibling && m.at <= at {
+                // Items below it that are not inside it are siblings too, even a little further in.
+                let last = k
+                for j in (k + 1)..i { if e.item(j) is .Some(x) && x.at < m.text { last = j } }
+                return .Some(last)
+            }
+            continue
+        }
+        let b = classify(e.doc.lines[k].state, t)
+        // Text at the margin after a blank line ends the list.
+        if b.kind != .Blank && b.mark == b.lead && e.doc.lines[k].state == 0 && (k == 0 || b.kind != .Para || e.doc.lines[k - 1].text.trim_view().is_empty()) { return .None }
+    }
+    .None
+}
+
+priv fn Ed.parent_of(e: Ed, i: u64) -> Option<u64> {
+    let .Some(m) = e.item(i) else { return .None }
+    e.above(i, m.at, m.quote, false)
+}
+
+/// Moves the selected items one level in or out, with their wrapped lines and selected children.
+/// An item goes under the one before it, at the column its text starts.
+priv fn Ed.nest(mut e: Ed, out: bool) {
+    e.doc.begin(0, e.now_ns)
+    // The item last moved: its old columns and its old and new indent.
+    let root: Option<Nested> = .None
+    let was: str = ""
+    let now: str = ""
+    let ends: Vec<u64> = []
+    for (a, b) in e.spans() {
+        let i = a
+        while i < e.doc.lines.len() {
+            let t = e.doc.lines[i].text.clone()
+            let c = classify(e.doc.lines[i].state, t)
+            let own = e.item(i)
+            if own is .Some(m) {
+                if i > b { break }
+                let child = if root is .Some(r) { m.at >= r.text } else { false }
+                if !child {
+                    root = own
+                    was = e.indent_of(i)
+                    now = was.clone()
+                    if out {
+                        if e.above(i, m.at, m.quote, false) is .Some(p) { now = e.indent_of(p) } else { now = "" }
+                    } else if e.above(i, m.at, m.quote, true) is .Some(s) {
+                        if e.item(s) is .Some(up) {
+                            now = e.indent_of(s)
+                            for _ in up.at..up.text { now.push(" ") }
+                        }
+                    }
+                }
+            } else {
+                let .Some(r) = root else {
+                    i += 1
+                    if i > b { break }
+                    continue
+                }
+                // Wrapped lines and later paragraphs go along; other text ends the item.
+                if c.kind == .Blank && i < b + 200 {
+                    i += 1
+                    continue
+                }
+                if columns(t, c.lead, c.mark) < r.text {
+                    if i >= b { break }
+                    root = .None
+                    i += 1
+                    continue
+                }
+            }
+            if was != now {
+                let ws: view str = t[c.lead..c.mark]
+                if ws.starts_with(was) { e.edit_start(i, c.lead, c.lead + was.len(), now) }
+                else {
+                    let cols = columns(t, c.lead, c.mark) + columns(now, 0, now.len())
+                    let less = columns(was, 0, was.len())
+                    let pad: str = ""
+                    for _ in less..std.num.max(cols, less) { pad.push(" ") }
+                    e.edit_start(i, c.lead, c.mark, pad)
+                }
+                if own is .Some(_) { ends.push(i) }
+            }
+            i += 1
+        }
+    }
+    for i in ends { e.number(i) }
+    e.doc.commit()
+}
+
+/// Gives a moved numbered item the number after the one before it, and counts on from there.
+priv fn Ed.number(mut e: Ed, i: u64) {
+    let .Some(m) = e.item(i) else { return }
+    let b = classify(e.doc.lines[i].state, e.doc.lines[i].text)
+    if b.kind == .Ordered {
+        let n: u64 = 1
+        if e.above(i, m.at, m.quote, true) is .Some(s) {
+            let u = classify(e.doc.lines[s].state, e.doc.lines[s].text)
+            if u.kind == .Ordered { n = number_of(e.doc.lines[s].text, u) + 1 }
+        }
+        if number_of(e.doc.lines[i].text, b) != n { let _ = e.doc.edit(pos(i, b.mark), pos(i, b.body - 2), "$n") }
+        e.renumber(i)
+    }
+}
+
+/// Runs of selected lines, each line once.
+priv fn Ed.spans(e: Ed) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for s in e.doc.sels {
+        let (a, b) = span_lines(s)
+        if out.len() > 0 && a <= out[out.len() - 1].1 {
+            a = out[out.len() - 1].1 + 1
+            if a > b { continue }
+        }
+        out.push((a, b))
+    }
+    out
+}
+
+/// Counts up the items after `line` in its numbered list.
+priv fn Ed.renumber(mut e: Ed, line: u64) {
+    let first = classify(e.doc.lines[line].state, e.doc.lines[line].text)
+    // The edit may have turned the line into code or front matter.
+    if first.kind != .Ordered { return }
+    let n = number_of(e.doc.lines[line].text, first)
+    let i = line + 1
+    while i < e.doc.lines.len() {
+        let b = classify(e.doc.lines[i].state, e.doc.lines[i].text)
+        if b.kind == .Ordered && b.mark == first.mark {
+            n += 1
+            if number_of(e.doc.lines[i].text, b) != n { let _ = e.doc.edit(pos(i, b.mark), pos(i, b.body - 2), "${n}") }
+        } else {
+            // Deeper lines belong to an item; anything else ends the list.
+            let t: view str = e.doc.lines[i].text
+            let ws = first.lead
+            while ws < t.len() && t.byte(ws) == ' ' { ws += 1 }
+            if ws <= first.mark || ws >= t.len() { return }
+        }
+        i += 1
+    }
+}
+
+priv fn number_of(t: str, b: Block) -> u64 {
+    let s: view str = t[b.mark..b.body - 2]
+    std.num.parse_u64(s) ?? 1
+}
+
+/// Lines touched by a selection. One that ends at column 0 leaves its last line out.
+priv fn span_lines(s: Sel) -> (u64, u64) {
+    let a = s.lo()
+    let b = s.hi()
+    (a.line, if b.line > a.line && b.col == 0 { b.line - 1 } else { b.line })
+}
+
+/// Tab and Shift-Tab: nests list items, indents other selected lines, else inserts spaces.
+pub fn Ed.indent(mut e: Ed, out: bool) {
+    merge_sels(mut e.doc)
+    let list = false
+    for (a, b) in e.spans() { for i in a..=b { if e.item(i) is .Some(_) { list = true } } }
+    if list {
+        e.nest(out)
+        return
+    }
+    if !out && e.doc.sels[0].is_caret() {
+        e.insert("    ", 0)
+        return
+    }
+    e.doc.begin(0, e.now_ns)
+    for (a, b) in e.spans() {
+        for i in a..=b {
+            if out {
+                let t: view str = e.doc.lines[i].text
+                let c: u64 = if t.starts_with("\t") { 1 } else if t.starts_with("  ") { 2 } else if t.starts_with(" ") { 1 } else { 0 }
+                if c > 0 { let _ = e.doc.edit(pos(i, 0), pos(i, c), "") }
+            } else if !e.doc.lines[i].text.is_empty() {
+                e.edit_start(i, 0, 0, "  ")
+            }
+        }
+    }
+    e.doc.commit()
+}
+
+/// Edits the start of a line and carries carets that sit exactly there along.
+priv fn Ed.edit_start(mut e: Ed, line: u64, from: u64, to: u64, ins: str) {
+    let _ = e.doc.edit(pos(line, from), pos(line, to), ins)
+    for k in 0..e.doc.sels.len() {
+        if e.doc.sels[k].head == pos(line, from) { e.doc.sels[k].head.col = from + ins.len() }
+        if e.doc.sels[k].anchor == pos(line, from) { e.doc.sels[k].anchor.col = from + ins.len() }
+    }
+}
+
+/// Makes the selected lines headings of `level`; 0 or the same level makes them plain.
+pub fn Ed.heading(mut e: Ed, level: u64) {
+    e.doc.begin(0, e.now_ns)
+    for (a, b) in e.spans() {
+        for i in a..=b {
+            let c = classify(e.doc.lines[i].state, e.doc.lines[i].text)
+            if e.doc.lines[i].state != 0 { continue }
+            let marks: str = ""
+            if level > 0 && !(c.kind == .Heading && c.level.to_u64() == level) {
+                for _ in 0..level { marks.push("#") }
+                marks.push(" ")
+            }
+            e.edit_start(i, c.mark, c.body, marks)
+        }
+    }
+    e.doc.commit()
+}
+
+@derive(Copy, Eq)
+pub enum Mark { Bullet, Number, Task, Quote }
+
+/// Adds the list or quote marker to the selected lines, or removes it when all have it.
+pub fn Ed.mark_lines(mut e: Ed, m: Mark) {
+    let all = true
+    for s in e.doc.sels {
+        let (a, b) = span_lines(s)
+        for i in a..=b {
+            let c = classify(e.doc.lines[i].state, e.doc.lines[i].text)
+            if c.kind == .Blank && a != b { continue }
+            let has = match m { .Bullet => c.kind == .Bullet, .Number => c.kind == .Ordered, .Task => c.kind == .Task, .Quote => c.quote > 0 }
+            if !has { all = false }
+        }
+    }
+    e.doc.begin(0, e.now_ns)
+    for (a, b) in e.spans() {
+        let num: u64 = 1
+        for i in a..=b {
+            let c = classify(e.doc.lines[i].state, e.doc.lines[i].text)
+            if e.doc.lines[i].state != 0 || (c.kind == .Blank && a != b) { continue }
+            if m == .Quote {
+                if all { e.edit_start(i, 0, c.lead, "") } else { e.edit_start(i, 0, 0, "> ") }
+                continue
+            }
+            let ins: str = if all { "" } else { match m { .Bullet => "- ", .Task => "- [ ] ", _ => "$num. " } }
+            e.edit_start(i, c.mark, c.body, ins)
+            num += 1
+        }
+    }
+    e.doc.commit()
+}
+
+/// Checks or clears the task on `line`.
+pub fn Ed.tick(mut e: Ed, line: u64) {
+    let c = classify(e.doc.lines[line].state, e.doc.lines[line].text)
+    if c.kind != .Task { return }
+    e.doc.begin(0, e.now_ns)
+    let _ = e.doc.edit(pos(line, c.mark + 3), pos(line, c.mark + 4), if c.checked { " " } else { "x" })
+    e.doc.commit()
+}
+
+/// Moves the selected lines up or down, or copies them there.
+pub fn Ed.shift_lines(mut e: Ed, down: bool, copy: bool) {
+    let s = e.doc.sels[0]
+    e.doc.sels = [s]
+    let (a, b) = span_lines(s)
+    let n = e.doc.lines.len()
+    let block = e.doc.text_in(pos(a, 0), pos(b, e.doc.lines[b].text.len()))
+    let count = b - a + 1
+    if !copy && ((down && b + 1 >= n) || (!down && a == 0)) { return }
+    e.doc.begin(0, e.now_ns)
+    let to = a
+    if copy {
+        let _ = e.doc.edit(pos(a, 0), pos(a, 0), "$block\n")
+        if down { to = a + count }
+    } else if down {
+        let next = e.doc.lines[b + 1].text.clone()
+        let _ = e.doc.edit(pos(a, 0), pos(b + 1, next.len()), "$next\n$block")
+        to = a + 1
+    } else {
+        let prev = e.doc.lines[a - 1].text.clone()
+        let _ = e.doc.edit(pos(a - 1, 0), pos(b, e.doc.lines[b].text.len()), "$block\n$prev")
+        to = a - 1
+    }
+    // A selection ending at the start of the next line has no such line after the last one.
+    e.doc.sels[0] = Sel { anchor: e.doc.clamp(pos(s.anchor.line - a + to, s.anchor.col)), head: e.doc.clamp(pos(s.head.line - a + to, s.head.col)) }
+    e.doc.commit()
+}
+
+pub fn Ed.delete_lines(mut e: Ed) {
+    e.doc.begin(0, e.now_ns)
+    let spans = e.spans()
+    let left: Vec<Sel> = []
+    for (a, _) in spans { left.push(Sel.at(pos(a, 0))) }
+    e.doc.sels = move left
+    let gone: u64 = 0
+    for k in 0..spans.len() {
+        let a = spans[k].0 - gone
+        let b = spans[k].1 - gone
+        let n = e.doc.lines.len()
+        let p = if b + 1 < n { e.doc.edit(pos(a, 0), pos(b + 1, 0), "") } else if a > 0 { e.doc.edit(pos(a - 1, e.doc.lines[a - 1].text.len()), e.doc.end(), "") } else { e.doc.edit(Pos {}, e.doc.end(), "") }
+        e.doc.sels[k] = Sel.at(pos(p.line, 0))
+        gone += b + 1 - a
+    }
+    e.doc.commit()
+}
+
+/// Opens an empty line below or above the caret.
+pub fn Ed.open_line(mut e: Ed, above: bool) {
+    let l = e.head().line
+    e.doc.sels = [Sel.at(pos(l, if above { 0 } else { e.doc.lines[l].text.len() }))]
+    e.insert("\n", 0)
+    if above { e.doc.sels = [Sel.at(pos(l, 0))] }
+}
+
+pub fn Ed.select_word(mut e: Ed, p: Pos) {
+    let t: view str = e.doc.lines[p.line].text
+    let (a, b) = word_at(t, p.col)
+    if a == b && b < t.len() { b = std.text.next_grapheme(t, b) }
+    e.doc.sels = [Sel { anchor: pos(p.line, a), head: pos(p.line, b) }]
+}
+
+/// Selects the word at the caret, then adds its next occurrence each time. `all` takes every one.
+pub fn Ed.select_next(mut e: Ed, all: bool) {
+    let last = e.doc.sels[e.doc.sels.len() - 1]
+    if last.is_caret() {
+        e.select_word(last.head)
+        if !all { return }
+        last = e.doc.sels[0]
+    }
+    let what = e.doc.text_in(last.lo(), last.hi())
+    if what.is_empty() || what.contains("\n") { return }
+    let hits = find_all(e.doc, what, true)
+    if all {
+        e.doc.sels = []
+        for h in hits { e.doc.sels.push(Sel { anchor: h, head: pos(h.line, h.col + what.len()) }) }
+        return
+    }
+    for turn in 0..2 {
+        for h in hits {
+            if turn == 0 && h < last.hi() { continue }
+            let taken = false
+            for s in e.doc.sels { if s.lo() == h { taken = true } }
+            if !taken {
+                e.doc.apart = false
+                e.doc.sels.push(Sel { anchor: h, head: pos(h.line, h.col + what.len()) })
+                return
+            }
+        }
+    }
+}
+
+pub fn Ed.select_all(mut e: Ed) { e.doc.sels = [Sel { anchor: Pos {}, head: e.doc.end() }] }
+
+/// True when nothing is selected, so copying takes whole lines.
+pub fn Ed.is_carets(e: Ed) -> bool {
+    for s in e.doc.sels { if !s.is_caret() { return false } }
+    true
+}
+
+/// Text of all selections, one per line. With only carets, their whole lines.
+pub fn Ed.copied(e: Ed) -> str {
+    let out: str = ""
+    if e.is_carets() {
+        for (a, b) in e.spans() {
+            for i in a..=b {
+                out.push(e.doc.lines[i].text)
+                out.push("\n")
+            }
+        }
+        return out
+    }
+    for k in 0..e.doc.sels.len() {
+        if k > 0 { out.push("\n") }
+        let s = e.doc.sels[k]
+        out.push(e.doc.text_in(s.lo(), s.hi()))
+    }
+    out
+}
+
+/// Puts back lines copied whole, above the caret's line.
+pub fn Ed.paste_lines(mut e: Ed, text: str) {
+    e.doc.begin(0, e.now_ns)
+    let p = e.doc.sels[0].head
+    let end = e.doc.edit(pos(p.line, 0), pos(p.line, 0), text)
+    e.doc.sels = [Sel.at(pos(end.line, p.col))]
+    e.doc.commit()
+}
+
+/// Pasted text; an address pasted over a selection becomes a link.
+pub fn Ed.paste(mut e: Ed, text: str) {
+    let s = e.doc.sels[0]
+    let url = text.starts_with("http://") || text.starts_with("https://")
+    if url && !s.is_caret() && s.lo().line == s.hi().line && !text.contains("\n") && !text.contains(" ") {
+        let label = e.doc.text_in(s.lo(), s.hi())
+        e.insert("[$label]($text)", 0)
+        return
+    }
+    e.insert(text.replace("\r\n", "\n"), 0)
+}

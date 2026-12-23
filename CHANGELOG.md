@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-23
+
+- Writer Blood: a native macOS version of Writer, written in Blood, in `apps/blood`. It keeps Writer's look, adds focus mode, typewriter scrolling, syntax highlighting for parts of speech and a style check, and shows a rendered preview when you press space on a Markdown file in Finder.
+
 ## 2026-12-13
 
 - Windows opened on notes are remembered. They show up in recent workspaces (the workspace menu at the bottom of the sidebar and the Dock menu, by name or by their first note), reopen with the tabs you had, and the most recent one comes back when Writer starts, like a folder does.

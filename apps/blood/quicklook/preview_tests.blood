@@ -1,0 +1,36 @@
+namespace preview
+
+priv fn body(src: str) -> str {
+    let held: Vec<str> = []
+    let ready = prepare(src, mut held)
+    let out: str = ""
+    finish(md.to_html_with(ready, md.Options.gfm()), held, mut out)
+    out.trim()
+}
+
+test "front matter" {
+    let (f, i) = front("---\ntitle: \"A: b\"\ntags:\n  - x\n  - y\n---\n# Hi")
+    assert f.len() == 2
+    assert f[0].1 == "A: b"
+    assert f[1].1 == "x, y"
+    assert i == 40
+    let (g, j) = front("---\n\nJust a rule\n")
+    assert g.len() == 0 && j == 0
+}
+
+test "marks Markdown lacks" {
+    assert body("a ==b **c**== d") == "<p>a <mark>b <strong>c</strong></mark> d</p>"
+    assert body("a == b") == "<p>a == b</p>"
+    assert body("`==a==` [[N|t]]") == "<p><code>==a==</code> <a class=\"note\">t</a></p>"
+    assert body("it costs $$5 or $$6") == "<p>it costs $$5 or $$6</p>"
+    assert body("$$x_1*y$$").contains("<msub><mi>")
+    assert body("```\n$$x$$ ==y==\n```").contains("$$x$$ ==y==")
+}
+
+test "code and safety" {
+    assert body("```rust\nfn a() {}\n```").contains("<i class=k>fn</i>")
+    assert body("```zzz\n<b>\n```").contains("&lt;b&gt;")
+    assert !body("<script>x</script>").contains("<script>")
+    assert !body("[a](javascript:x)").contains("javascript")
+    assert body("```mermaid\ngraph LR\nA-->B\n```").contains("<svg")
+}

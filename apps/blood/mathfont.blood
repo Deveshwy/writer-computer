@@ -1,0 +1,223 @@
+/// The math font: glyph boxes from CoreText, and the constants, variants and kerns of its MATH table.
+namespace writer
+
+/// Face the glyph-numbered copy of the font is registered under.
+const MATH_FACE: u8 = 32
+const MATH_SPEC: str = "/System/Library/Fonts/Supplemental/STIXTwoMath.otf#glyphs"
+const MATH_CAP: f32 = 0.657
+const MATH_ASC: f32 = 0.762
+const MATH_DESC: f32 = 0.238
+
+/// Advance and ink box of a glyph, in ems, up from the baseline.
+@derive(Copy)
+pub struct Gm { pub adv: f32 = -1.0, pub l: f32 = 0.0, pub b: f32 = 0.0, pub r: f32 = 0.0, pub t: f32 = 0.0 }
+
+pub struct MathFont {
+    pub tried: bool = false
+    /// Host the drawing face was registered with.
+    pub host: u64 = 0
+    pub table: Vec<u8> = []
+    /// Indexed by glyph; `adv < 0` until asked for.
+    pub boxes: Vec<Gm> = []
+    /// Advance of the space, in ems.
+    pub blank: f32 = 0.25
+    /// Per text face, the math size that makes capitals equally tall.
+    pub fit: Vec<(u8, f32)> = []
+}
+
+/// Opens the font on first use. False when this Mac does not have it.
+pub fn MathFont.open(mut f: MathFont, host: u64) -> bool needs { ui.WindowHost, Native } {
+    f.load()
+    if f.table.is_empty() { return false }
+    if host != f.host && host != 0 {
+        let _ = ui.WindowHost.font(host, MATH_FACE.to_u64(), MATH_SPEC, 0)
+        f.host = host
+    }
+    true
+}
+
+pub fn MathFont.load(mut f: MathFont) needs { Native } {
+    if f.tried { return }
+    f.tried = true
+    let buf: Vec<u8> = std.Vec.filled(65536, 0)
+    let n = Native.math_table(mut buf)
+    if n < 230 { return }
+    buf.truncate(n)
+    f.table = move buf
+    f.boxes = std.Vec.filled(8192, Gm {})
+    f.blank = std.num.max(f.gm(Native.math_glyph(0x20)).adv, 0.1)
+}
+
+pub fn MathFont.gm(mut f: MathFont, g: u32) -> Gm needs { Native } {
+    let i = g.to_u64()
+    if i >= f.boxes.len() { return Gm { adv: 0.0 } }
+    if f.boxes[i].adv < 0.0 {
+        let o: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        let _ = Native.math_box(g, mut o)
+        f.boxes[i] = Gm { adv: o[0] / 1000.0, l: o[1] / 1000.0, b: o[2] / 1000.0, r: o[3] / 1000.0, t: o[4] / 1000.0 }
+    }
+    f.boxes[i]
+}
+
+priv fn MathFont.u16(f: MathFont, at: u64) -> u64 {
+    if at + 1 < f.table.len() { f.table[at].to_u64() * 256 + f.table[at + 1].to_u64() } else { 0 }
+}
+
+/// A signed entry of the table, in ems.
+priv fn MathFont.em(f: MathFont, at: u64) -> f32 {
+    let v = f.u16(at).to_f32()
+    (if v >= 32768.0 { v - 65536.0 } else { v }) / 1000.0
+}
+
+/// MathConstants by position among the value records.
+pub const C_AXIS: u64 = 1
+pub const C_ACCENT_BASE: u64 = 2
+pub const C_SUB_DOWN: u64 = 4
+pub const C_SUB_TOP_MAX: u64 = 5
+pub const C_SUB_DROP: u64 = 6
+pub const C_SUP_UP: u64 = 7
+pub const C_SUP_UP_CRAMPED: u64 = 8
+pub const C_SUP_BOTTOM_MIN: u64 = 9
+pub const C_SUP_DROP: u64 = 10
+pub const C_SCRIPT_GAP: u64 = 11
+pub const C_SUP_BOTTOM_MAX: u64 = 12
+pub const C_AFTER_SCRIPT: u64 = 13
+pub const C_UP_GAP: u64 = 14
+pub const C_UP_RISE: u64 = 15
+pub const C_LOW_GAP: u64 = 16
+pub const C_LOW_DROP: u64 = 17
+pub const C_STACK_UP: u64 = 18
+pub const C_STACK_DOWN: u64 = 20
+pub const C_STACK_GAP: u64 = 22
+pub const C_NUM_UP: u64 = 28
+pub const C_DEN_DOWN: u64 = 30
+pub const C_NUM_GAP: u64 = 32
+pub const C_DEN_GAP: u64 = 35
+pub const C_OVER_GAP: u64 = 39
+pub const C_ROOT_GAP: u64 = 45
+pub const C_ROOT_RULE: u64 = 47
+pub const C_ROOT_BEFORE: u64 = 49
+pub const C_ROOT_AFTER: u64 = 50
+
+pub fn MathFont.c(f: MathFont, i: u64) -> f32 { f.em(f.u16(4) + 8 + 4 * i) }
+
+/// Index of a glyph in the coverage table at `at`.
+priv fn MathFont.covered(f: MathFont, at: u64, g: u32) -> Option<u64> {
+    let g64 = g.to_u64()
+    let n = f.u16(at + 2)
+    let ranges = f.u16(at) == 2
+    let step: u64 = if ranges { 6 } else { 2 }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let p = at + 4 + m * step
+        let a = f.u16(p)
+        let b = if ranges { f.u16(p + 2) } else { a }
+        if g64 < a { hi = m } else if g64 > b { lo = m + 1 } else { return .Some(if ranges { f.u16(p + 4) + g64 - a } else { m }) }
+    }
+    .None
+}
+
+/// How far a slanted glyph leans past its advance.
+pub fn MathFont.lean(f: MathFont, g: u32) -> f32 {
+    let info = f.u16(6)
+    let at = info + f.u16(info)
+    if f.covered(at + f.u16(at), g) is .Some(i) { f.em(at + 4 + i * 4) } else { 0.0 }
+}
+
+/// Where an accent sits over a glyph, or where an accent's own middle is.
+pub fn MathFont.top_at(f: MathFont, g: u32) -> Option<f32> {
+    let info = f.u16(6)
+    let at = info + f.u16(info + 2)
+    if f.covered(at + f.u16(at), g) is .Some(i) { .Some(f.em(at + 4 + i * 4)) } else { .None }
+}
+
+/// Kern at a corner of a glyph at height `h`: 0 for a superscript, 2 for a subscript.
+pub fn MathFont.corner(f: MathFont, g: u32, side: u64, h: f32) -> f32 {
+    let info = f.u16(6)
+    let rel = f.u16(info + 6)
+    if rel == 0 { return 0.0 }
+    let at = info + rel
+    let .Some(i) = f.covered(at + f.u16(at), g) else { return 0.0 }
+    let k = f.u16(at + 4 + i * 8 + side * 2)
+    if k == 0 { return 0.0 }
+    let n = f.u16(at + k)
+    let j: u64 = 0
+    while j < n && h >= f.em(at + k + 2 + j * 4) { j += 1 }
+    f.em(at + k + 2 + n * 4 + j * 4)
+}
+
+/// Offset of the bigger forms of a glyph, 0 when it has none.
+priv fn MathFont.forms(f: MathFont, g: u32, tall: bool) -> u64 {
+    let v = f.u16(8)
+    let .Some(i) = f.covered(v + f.u16(v + if tall { 2 } else { 4 }), g) else { return 0 }
+    let skip = if tall { 0 } else { f.u16(v + 6) }
+    v + f.u16(v + 10 + (skip + i) * 2)
+}
+
+/// The variant to use for `want` ems: the first at least that long, or with `under` the last no longer.
+/// The flag is false when even the longest is too short.
+pub fn MathFont.variant(f: MathFont, g: u32, want: f32, tall: bool, under: bool) -> (u32, bool) {
+    let at = f.forms(g, tall)
+    if at == 0 { return (g, true) }
+    let n = f.u16(at + 2)
+    let best = g
+    for i in 0..n {
+        let v = f.u16(at + 4 + i * 4).to_u32()
+        let long = f.u16(at + 6 + i * 4).to_f32() / 1000.0
+        if under {
+            if i > 0 && long > want { return (best, true) }
+        } else if long >= want { return (v, true) }
+        best = v
+    }
+    (best, under)
+}
+
+/// One piece of a glyph built to length: which glyph, and where it starts.
+@derive(Copy)
+pub struct Part { pub g: u32, pub at: f32 }
+
+/// Pieces that together span `want` ems, and the length they reach. Empty when the glyph has none.
+pub fn MathFont.build(f: MathFont, g: u32, want: f32, tall: bool) -> (Vec<Part>, f32) {
+    let out: Vec<Part> = []
+    let forms = f.forms(g, tall)
+    if forms == 0 || f.u16(forms) == 0 { return (move out, 0.0) }
+    let at = forms + f.u16(forms)
+    let n = f.u16(at + 4)
+    let lap = f.u16(f.u16(8)).to_f32() / 1000.0
+    let reps: u64 = 0
+    let full: f32 = 0.0
+    let count: u64 = 0
+    loop {
+        full = 0.0
+        count = 0
+        for i in 0..n {
+            let p = at + 6 + i * 10
+            let k = if (f.u16(p + 8) & 1) != 0 { reps } else { 1 }
+            full += f.u16(p + 6).to_f32() / 1000.0 * k.to_f32()
+            count += k
+        }
+        if count > 0 && full - lap * (count - 1).to_f32() >= want { break }
+        reps += 1
+        if reps > 200 { return (move out, 0.0) }
+    }
+    // Spare length goes into the joints.
+    let joint = lap
+    if count > 1 { joint = lap + (full - lap * (count - 1).to_f32() - want) / (count - 1).to_f32() }
+    let end: f32 = 0.0
+    let tail: f32 = 0.0
+    for i in 0..n {
+        let p = at + 6 + i * 10
+        let long = f.u16(p + 6).to_f32() / 1000.0
+        let k = if (f.u16(p + 8) & 1) != 0 { reps } else { 1 }
+        for _ in 0..k {
+            // Pieces overlap only along their straight ends.
+            if !out.is_empty() { end -= std.num.min(joint, std.num.min(tail, f.u16(p + 2).to_f32() / 1000.0)) }
+            out.push(Part { g: f.u16(p).to_u32(), at: end })
+            end += long
+            tail = f.u16(p + 4).to_f32() / 1000.0
+        }
+    }
+    (move out, end)
+}

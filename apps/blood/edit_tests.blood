@@ -1,0 +1,330 @@
+/// Editing by construct: which marks show, links, completion, pictures, code blocks and the rail.
+namespace writer
+
+/// `|` is the caret, or two of them the selection.
+priv fn at_bars(text: str) -> Ed {
+    let parts = text.split("|")
+    let clean: str = ""
+    let marks: Vec<Pos> = []
+    for i in 0..parts.len() {
+        clean.push(parts[i])
+        if i + 1 < parts.len() {
+            let n = clean.split("\n")
+            marks.push(pos(n.len() - 1, n[n.len() - 1].len()))
+        }
+    }
+    let e = Ed.of(clean)
+    e.doc.sels = [Sel { anchor: marks[0], head: marks[marks.len() - 1] }]
+    e
+}
+
+priv fn bars(e: Ed) -> str {
+    let s = e.doc.sels[0]
+    let two: Vec<Pos> = if s.is_caret() { [s.head] } else { [s.lo(), s.hi()] }
+    let out: str = ""
+    for i in 0..e.doc.lines.len() {
+        if i > 0 { out.push("\n") }
+        let t: view str = e.doc.lines[i].text
+        let from: u64 = 0
+        for p in two {
+            if p.line != i { continue }
+            out.push(t[from..p.col])
+            out.push("|")
+            from = p.col
+        }
+        out.push(t[from..])
+    }
+    out
+}
+
+priv fn does(text: str, f: |mut Ed| -> ()) -> str {
+    let e = at_bars(text)
+    f(mut e)
+    bars(e)
+}
+
+/// The text of a line as it is drawn, `·` for what its marks leave out.
+priv fn seen(mut e: Ed, i: u64) -> str needs { ui.WindowHost, Native } {
+    e.look.host = 987654
+    let _ = e.lay(i)
+    let out: str = ""
+    let t: view str = e.doc.lines[i].text
+    if e.doc.lines[i].lay is .Some(b) { for r in b.view().runs {
+        if (r.style & S_LIST) != 0 { continue }
+        out.push(t[r.a.to_u64()..r.b.to_u64()])
+    } }
+    out
+}
+
+test "marks show for the construct at the caret" {
+    provide { ui.WindowHost, Native } {
+        let e = at_bars("a **b|** and [c](d) `x`")
+        check(seen(mut e, 0), "a **b** and c x")
+        e.doc.sels = [Sel.at(pos(0, 14))]
+        check(seen(mut e, 0), "a b and [c](d) x")
+        e.doc.sels = [Sel.at(pos(0, 1))]
+        check(seen(mut e, 0), "a b and c x")
+        e.doc.sels = [Sel { anchor: pos(0, 0), head: pos(0, 23) }]
+        check(seen(mut e, 0), "a **b** and [c](d) `x`")
+        // One inside another.
+        e = at_bars("***a* b|** *c*")
+        check(seen(mut e, 0), "**a b** c")
+        // What shows stays as it was while the button is down.
+        e = at_bars("|x\n**b** *c*")
+        e.doc.held = [Sel.at(pos(0, 0))]
+        e.doc.sels = [Sel { anchor: pos(1, 3), head: pos(1, 8) }]
+        check(seen(mut e, 1), "b c")
+        e.doc.held.clear()
+        check(seen(mut e, 1), "**b** *c*")
+    }
+}
+
+test "only the line whose marks change is laid out again" {
+    provide { ui.WindowHost, Native } {
+        let e = Ed.of("**a** b c\n**d** e\n**f**")
+        e.look.host = 987654
+        for i in 0..3 { let _ = e.lay(i) }
+        let made = e.kit.made
+        e.doc.sels = [Sel.at(pos(0, 7))]
+        for i in 0..3 { let _ = e.lay(i) }
+        assert e.kit.made == made + 1
+        e.doc.sels = [Sel.at(pos(0, 8))]
+        for i in 0..3 { let _ = e.lay(i) }
+        assert e.kit.made == made + 1
+        e.doc.sels = [Sel.at(pos(1, 2))]
+        for i in 0..3 { let _ = e.lay(i) }
+        assert e.kit.made == made + 2
+    }
+}
+
+priv fn kind_of(e: Ed, i: u64) -> (Kind, u8) { if e.doc.lines[i].lay is .Some(b) { (b.view().block.kind, b.view().block.level) } else { (.Para, 0) } }
+
+test "headings by underline, and links by name" {
+    provide { ui.WindowHost, Native } {
+        let e = Ed.of("Title\n===\n\nOther\nlines\n---\n\n- a\n---\n\nSee [the docs][d] or [d].\n\n[d]: https://x.y")
+        e.look.host = 987654
+        for i in 0..e.doc.lines.len() { let _ = e.lay(i) }
+        assert kind_of(e, 0) == (Kind.Heading, 1)
+        assert kind_of(e, 3) == (Kind.Heading, 2) && kind_of(e, 4) == (Kind.Heading, 2)
+        assert kind_of(e, 7).0 == .Bullet && kind_of(e, 8).0 == .Rule
+        assert target_at(e.doc.lines[10].text, 6) is .Some(.Ref { name }) && name == "d"
+        assert definition("[d]: https://x.y", "D") is .Some(u) && u == "https://x.y"
+        assert definition("[d]: https://x.y", "e") is .None
+    }
+}
+
+test "styles wrap and unwrap" {
+    check(does("so |many| words", |mut e| e.toggle("**")), "so **|many|** words")
+    check(does("so **|many|** words", |mut e| e.toggle("**")), "so |many| words")
+    check(does("so |**many**| words", |mut e| e.toggle("**")), "so |many| words")
+    check(does("so ma|ny words", |mut e| e.toggle("*")), "so *|many|* words")
+    check(does("so **ma|ny more** words", |mut e| e.toggle("**")), "so ma|ny more words")
+    check(does("so **many more|** words", |mut e| e.toggle("**")), "so many more| words")
+    check(does("so **many *ot|hers* more**", |mut e| e.toggle("**")), "so many *ot|hers* more")
+    check(does("so __ma|ny__ words", |mut e| e.toggle("**")), "so ma|ny words")
+    check(does("a |", |mut e| e.toggle("**")), "a **|**")
+    check(does("a **|**", |mut e| e.toggle("**")), "a |")
+    check(does("a **|b|**", |mut e| e.toggle("*")), "a ***|b|***")
+    check(does("a |b **c** d|", |mut e| e.toggle("**")), "a **|b c d|**")
+    check(does("use `co|de` here", |mut e| e.toggle("`")), "use co|de here")
+    check(does("- |one\n- two|\n\nthree", |mut e| e.toggle("**")), "- **|one**\n- **two|**\n\nthree")
+    check(does("- **|one**\n- **two|**\n\nthree", |mut e| e.toggle("**")), "- |one\n- two|\n\nthree")
+    check(does("|# A\n\n> b  |", |mut e| e.toggle("~~")), "# ~~|A~~\n\n> ~~b|~~  ")
+    // Undone in one step.
+    let e = at_bars("|one\ntwo|")
+    e.toggle("**")
+    assert e.doc.undo()
+    check(bars(e), "|one\ntwo|")
+}
+
+test "a link takes the address typed next" {
+    check(does("see |this| now", |mut e| e.link()), "see [this](|url|) now")
+    check(does("see |", |mut e| e.link()), "see [](|url|)")
+    check(does("see [th|is](a.md)", |mut e| e.link()), "see [this](|a.md|)")
+    check(does("|a\nb|", |mut e| e.link()), "|a\nb|")
+}
+
+test "return, and the caret beside a bullet" {
+    check(does("  a|", |mut e| e.enter()), "  a\n  |")
+    check(does("  a\n\n  |", |mut e| e.enter()), "  a\n\n|")
+    check(does("> a|", |mut e| e.enter()), "> a\n> |")
+    check(does("> a\n> |", |mut e| e.enter()), "> a\n|")
+    check(does("- [x] a|", |mut e| e.enter()), "- [x] a\n- [ ] |")
+    provide { ui.WindowHost, Native } {
+        check(does("- |a", |mut e| e.go(.Left, false)), "|- a")
+        check(does("|- [ ] a", |mut e| e.go(.Right, false)), "- [ ] |a")
+        check(does("1. |a", |mut e| e.go(.Left, false)), "1.| a")
+    }
+}
+
+test "addresses and names of links" {
+    assert slug("What’s New? (2.0) — a_b") == "whats-new-20-a_b"
+    let d = Doc.from_text("# A b\n\n## A b\n\n```\n# A c\n```\n## C `d` ##")
+    assert heading_line(d, "a-b") == .Some(0) && heading_line(d, "a-b-2") == .Some(2) && heading_line(d, "a-c") == .None
+    assert tidy_path("/a/./b/../c//d.md") == "/a/c/d.md"
+    assert address_of("a-assets/x.png") == "a-assets/x.png" && address_of("a b/<x>.png") == "<a b/%3Cx%3E.png>"
+    assert is_picture("/x/A.PNG") && !is_picture("/x/a.md")
+}
+
+priv fn note_app(dir: str, text: str) -> App needs { std.sys.Fs, Native, ui.WindowHost } {
+    let support: str = "$dir/support"
+    let made = try std.sys.Fs.make_dir_all(support)
+    let _ = made.ok()
+    let a = App { support, w: 1000.0, h: 700.0 }
+    a.blank()
+    a.host = 987654
+    a.ready = true
+    a.cfg.sidebar = false
+    let r = Native.save("$dir/ws/note.md", text, 0)
+    if r <= 0 {
+        let again = try std.sys.Fs.make_dir_all("$dir/ws/sub")
+        let _ = again.ok()
+        assert Native.save("$dir/ws/note.md", text, 0) > 0
+    }
+    a.set_root("$dir/ws")
+    a.open_note("$dir/ws/note.md", false)
+    a.theme()
+    a.fit()
+    a
+}
+
+priv fn send(mut a: App, move m: Msg) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    let cmds = ui.Cmds.new<Msg>()
+    a.update(move m, mut cmds)
+}
+
+test "completing a note's name" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("writer_comp")?
+        defer t.close_quiet()
+        let dir = t.path()
+        std.sys.Fs.make_dir_all("$dir/ws/sub")?
+        for n in ["Alpha.md", "Beta.md", "sub/Alpha.md"] { assert Native.save("$dir/ws/$n", "x", 0) > 0 }
+        let a = note_app(dir, "see \n\n`x `")
+        let k = a.cur
+        a.notes[k].ed.doc.sels = [Sel.at(pos(0, 4))]
+        send(mut a, .Text("["))
+        assert !a.comp.open
+        send(mut a, .Text("["))
+        assert a.comp.open && a.comp.items.len() == 3
+        send(mut a, .Text("b"))
+        assert a.comp.items.len() == 1 && a.comp.items[0].label == "Beta"
+        send(mut a, .Key { key: .Enter, mods: ui.Mods {} })
+        check(a.notes[k].ed.doc.to_text(), "see [[Beta]]\n\n`x `")
+        assert !a.comp.open && a.notes[k].ed.head() == pos(0, 12)
+        // Two notes of one name: the path tells them apart.
+        for s in ["[", "[", "a", "l"] { send(mut a, .Text(s.clone())) }
+        assert a.comp.items.len() == 2
+        send(mut a, .Key { key: .Down, mods: ui.Mods {} })
+        let want = a.comp.items[1].detail == "sub"
+        send(mut a, .Key { key: .Tab, mods: ui.Mods {} })
+        check(a.notes[k].ed.doc.to_text(), if want { "see [[Beta]][[sub/Alpha]]\n\n`x `" } else { "see [[Beta]][[Alpha]]\n\n`x `" })
+        // Escape puts it away for this link only.
+        for s in ["[", "["] { send(mut a, .Text(s.clone())) }
+        send(mut a, .Key { key: .Escape, mods: ui.Mods {} })
+        send(mut a, .Text("a"))
+        assert !a.comp.open
+        // Not in code.
+        a.notes[k].ed.doc.sels = [Sel.at(pos(2, 3))]
+        for s in ["[", "["] { send(mut a, .Text(s.clone())) }
+        assert !a.comp.open
+        assert wiki_start("[[a]] b", 7) == .None && wiki_start("[[a#b", 5) == .None && wiki_start("x [[a b", 7) == .Some(4)
+    }
+}
+
+test "pictures are kept beside the note" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("writer_pic")?
+        defer t.close_quiet()
+        let dir = t.path()
+        let a = note_app(dir, "one ")
+        let k = a.cur
+        a.notes[k].ed.doc.sels = [Sel.at(pos(0, 4))]
+        a.put_picture([1, 2, 3], "png", "image")
+        let text = a.notes[k].ed.doc.to_text()
+        assert text.starts_with("one ![image](note-assets/2") && text.ends_with(".png)")
+        let rel: view str = text[13..text.len() - 1]
+        assert std.sys.Fs.read("$dir/ws/$rel")? == [1, 2, 3]
+        // Over the limit nothing changes.
+        let big: Vec<u8> = std.Vec.filled(5 * 1024 * 1024 + 1, 0)
+        a.put_picture(big, "png", "image")
+        assert a.notes[k].ed.doc.to_text() == text && !a.said.is_empty()
+        // Beside the note already: linked where it is. From elsewhere: copied.
+        assert Native.save("$dir/ws/sub dir.png", "p", 0) > 0 && Native.save("$dir/out.jpg", "j", 0) > 0
+        a.notes[k].ed.select_all()
+        a.put_files(["$dir/ws/sub dir.png", "$dir/out.jpg"])
+        let two = a.notes[k].ed.doc.to_text()
+        assert two.starts_with("![sub dir](<sub dir.png>)\n![out](note-assets/") && two.ends_with(".jpg)")
+    }
+}
+
+test "code blocks slide as one" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("writer_code")?
+        defer t.close_quiet()
+        let long: str = "let x = 'a long line'; ".repeat(20)
+        let a = note_app(t.path(), "top\n\n```js\n$long\nshort\n```\n\nend\n")
+        let k = a.cur
+        assert a.notes[k].ed.rows(3) == 1
+        let r = area_at(a.notes[k].ed.doc, 4)
+        assert r.on && r.first == 2 && r.last == 5 && !area_at(a.notes[k].ed.doc, 7).on
+        check(code_in(a.notes[k].ed.doc, r), "$long\nshort")
+        let y = a.notes[k].ed.shown[4].y + 4.0
+        assert a.slide(y, 100.0)
+        assert a.notes[k].ed.slid(3) == 100.0 && a.notes[k].ed.slid(4) == 100.0 && a.notes[k].ed.slid(7) == 0.0
+        // Clicking finds what is seen, and the caret stands where it is drawn.
+        let p = a.notes[k].ed.hit(200.0, a.notes[k].ed.shown[3].y + 4.0)
+        assert (a.notes[k].ed.caret_x(p, 0) - 200.0).abs() < 12.0
+        // An edit above moves the block, not how far it is slid.
+        let _ = a.notes[k].ed.doc.edit(pos(0, 0), pos(0, 0), "new\n")
+        a.fit()
+        assert a.notes[k].ed.slid(4) == 100.0 && a.notes[k].ed.slid(3) == 100.0
+        // The caret is brought into view, and back to the start.
+        a.notes[k].ed.doc.sels = [Sel.at(pos(4, long.len()))]
+        a.notes[k].ed.reveal()
+        assert a.notes[k].ed.slid(4) > 1000.0
+        a.notes[k].ed.doc.sels = [Sel.at(pos(5, 0))]
+        a.notes[k].ed.reveal()
+        assert a.notes[k].ed.slid(4) == 0.0
+        assert !a.slide(2.0, 100.0)
+        // The copy button is there only while the pointer is over the block, and a press on it is not
+        // one on the text.
+        let (w, cx) = a.column()
+        a.notes[k].ed.scroll_to(0.0)
+        let fy: f32 = 0.0
+        for s in a.notes[k].ed.shown { if s.line == 3 { fy = s.y } }
+        assert !a.over_at(cx + w - 18.0, fy + 18.0).hot
+        a.over = a.over_at(cx + 40.0, fy + 18.0)
+        assert a.over_at(cx + w - 18.0, fy + 18.0).hot && !a.over_at(cx + 40.0, fy + 18.0).hot
+        let was = a.notes[k].ed.head()
+        send(mut a, .Down { x: cx + w - 18.0, y: fy + 18.0, clicks: 1, mods: ui.Mods {} })
+        send(mut a, .Up)
+        assert a.copied == 4 && a.notes[k].ed.head() == was
+    }
+}
+
+test "the rail follows edits" {
+    let r = Rng { x: 4711 }
+    let parts = ["# a\n", "## b\n", "text\n", "\n", "#### d\n", "```\n", "### c", "x", " # e\n", "---\n", "#", "# \n"]
+    let d = Doc.from_text("# one\n\n## two\n\n### three\n")
+    let h = Heads {}
+    for step in 0..3000 {
+        let n = d.lines.len()
+        let a = pos(r.next(n), 0)
+        a.col = r.next(d.lines[a.line].text.len() + 1)
+        let b = a
+        if r.next(3) == 0 {
+            b.line = std.num.min(a.line + r.next(4), n - 1)
+            b.col = d.lines[b.line].text.len()
+            if b < a { b = a }
+        }
+        let _ = d.splice(a, b, if r.next(3) == 0 { "" } else { parts[r.next(parts.len())] })
+        if r.next(4) == 0 { continue }
+        h.update(d)
+        let fresh = Heads {}
+        fresh.update(Doc.from_text(d.to_text()))
+        if h.lines != fresh.lines { dbg(step); dbg(d.to_text()) }
+        assert h.lines == fresh.lines
+    }
+    assert plain_text("A **b** and [c](d) ") == "A b and c"
+}

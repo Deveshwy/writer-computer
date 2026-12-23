@@ -1,0 +1,905 @@
+/// Diagrams made of boxes and links: flowcharts, class diagrams and state diagrams. The `mermaid`
+/// package places the boxes and routes the links; how they look is decided here.
+namespace writer
+
+/// Text sizes for the package. A label `@7` stands for something of the seventh width.
+struct Ruler {
+    w: Widths
+    sizes: Vec<f32> = []
+    /// Height of one stand-in line.
+    unit: f32 = 10.0
+}
+
+impl mermaid.TextMeasure for Ruler {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        if !m.sizes.is_empty() {
+            let v: u64 = 0
+            if text.starts_with("@") { for i in 1..text.len() { v = v * 10 + (text.byte(i) - '0').to_u64() } }
+            return mermaid.TextBox { w: if v < m.sizes.len() { m.sizes[v] } else { 1.0 }, h: if font.size_pt == T_LINE { 10.0 } else { m.unit }, wrapped: false }
+        }
+        mermaid.TextBox { w: m.w.of(text, font.size_pt, if font.weight >= 600 { SEMI } else { REG }), h: font.size_pt * 1.35, wrapped: false }
+    }
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox { m.measure_line(text, font) }
+}
+
+/// What a link looks like. Ends: 0 plain, 1 arrow, 2 dot, 3 cross, 4 hollow triangle, 5 diamond, 6 hollow diamond, 7 open arrow.
+struct Link {
+    a: u64 = 0
+    b: u64 = 0
+    rows: Vec<str> = []
+    dashed: bool = false
+    thick: bool = false
+    hidden: bool = false
+    tail: u32 = 0
+    head: u32 = 0
+    /// Words next to each end.
+    near: str = ""
+    far: str = ""
+}
+
+/// One link of a placed diagram, in coordinates where links run along `m` and spread along `c`.
+struct Way { pts: Vec<P2>, end0: f32 = 0.0, end1: f32 = 0.0 }
+
+priv fn flip(p: P2, across: bool) -> P2 { if across { p2(p.y, p.x) } else { p } }
+
+struct Site { x: f32, y: f32, w: f32, h: f32, shape: mermaid.NodeShape }
+
+priv fn Site.flat(s: Site) -> bool { !(s.shape is .Diamond || s.shape is .Circle || s.shape is .DoubleCircle || s.shape is .Hexagon) }
+
+/// How far the outline lies inside the box's edge, `o` away from the middle of that side.
+priv fn Site.inset(s: Site, o: f32, across: bool) -> f32 {
+    let half = (if across { s.h } else { s.w }) / 2.0
+    let deep = (if across { s.w } else { s.h }) / 2.0
+    let t = std.num.min(std.f32.abs(o) / half, 1.0)
+    match s.shape {
+        .Diamond => t * deep
+        .Circle | .DoubleCircle => deep * (1.0 - std.f32.sqrt(1.0 - t * t))
+        .Hexagon if across => t * s.h * 0.25
+        _ => 0.0
+    }
+}
+
+/// Draws the links of a placed diagram: smooth curves that leave and reach boxes straight on.
+/// `dots` are the drawn sizes of nodes smaller than their place; 0 for others.
+priv fn wire(mut d: Draw, scene: mermaid.Scene, links: Vec<Link>, dots: Vec<f32>, k: Inks) {
+    let across = scene.dir is .Right || scene.dir is .Left
+    let n = scene.edges.len()
+    let sites: Vec<Site> = []
+    for i in 0..scene.nodes.len() {
+        let q = scene.nodes[i].rect
+        let s = Site { x: q.x, y: q.y, w: q.w, h: q.h, shape: scene.nodes[i].shape }
+        if i < dots.len() && dots[i] > 0.0 {
+            let c = p2(q.x + q.w / 2.0, q.y + q.h / 2.0)
+            s = Site { x: c.x - dots[i] / 2.0, y: c.y - dots[i] / 2.0, w: dots[i], h: dots[i], shape: .Circle }
+        }
+        sites.push(s)
+    }
+    for q in scene.subgraphs { sites.push(Site { x: q.rect.x, y: q.rect.y, w: q.rect.w, h: q.rect.h, shape: .Rect }) }
+    let node_at: Vec<u64> = std.Vec.filled(scene.nodes.len(), 0)
+    for i in 0..scene.nodes.len() { if scene.nodes[i].id.index() < node_at.len() { node_at[scene.nodes[i].id.index()] = i } }
+    let ends: Vec<(u64, u64)> = []
+    for e in scene.edges {
+        let a = node_at[std.num.min(e.from.index(), node_at.len() - 1)]
+        let b = node_at[std.num.min(e.to.index(), node_at.len() - 1)]
+        for q in 0..scene.subgraphs.len() {
+            if e.from_subgraph is .Some(s) && scene.subgraphs[q].id == s { a = scene.nodes.len() + q }
+            if e.to_subgraph is .Some(s) && scene.subgraphs[q].id == s { b = scene.nodes.len() + q }
+        }
+        ends.push((a, b))
+    }
+    // Everything touching one side of a box shares that side: (box, far side, wants, link, is target)
+    let ports: Vec<(u64, bool, f32, u64, bool)> = []
+    for i in 0..n {
+        let e: view mermaid.LayoutEdge = scene.edges[i]
+        if e.self_loop || e.waypoints.len() < 2 { continue }
+        let (a, b) = ends[i]
+        let ca = flip(p2(sites[a].x + sites[a].w / 2.0, sites[a].y + sites[a].h / 2.0), across)
+        let cb = flip(p2(sites[b].x + sites[b].w / 2.0, sites[b].y + sites[b].h / 2.0), across)
+        let m = e.waypoints.len()
+        let wa: f32 = if m > 2 { flip(p2(e.waypoints[1].x, e.waypoints[1].y), across).x } else { cb.x }
+        let wb: f32 = if m > 2 { flip(p2(e.waypoints[m - 2].x, e.waypoints[m - 2].y), across).x } else { ca.x }
+        ports.push((a, cb.y > ca.y, wa, i, false))
+        ports.push((b, cb.y < ca.y, wb, i, true))
+    }
+    let at: Vec<(P2, P2)> = std.Vec.filled(n, (p2(0.0, 0.0), p2(0.0, 0.0)))
+    for p in ports {
+        let rank: u64 = 0
+        let many: u64 = 0
+        for q in ports {
+            if q.0 != p.0 || q.1 != p.1 { continue }
+            many += 1
+            if q.2 < p.2 || (q.2 == p.2 && (q.3 < p.3 || (q.3 == p.3 && !q.4 && p.4))) { rank += 1 }
+        }
+        let s: view Site = sites[p.0]
+        let side = if across { s.h } else { s.w }
+        let gap = std.num.min(side * 0.56 / std.num.max(many - 1, 1).to_f32(), if s.shape is .Diamond { side * 0.4 } else { 34.0 })
+        let o = (rank.to_f32() - (many - 1).to_f32() / 2.0) * gap
+        let deep = s.inset(o, across)
+        let c = flip(p2(s.x + s.w / 2.0, s.y + s.h / 2.0), across)
+        let half = (if across { s.w } else { s.h }) / 2.0
+        let q = p2(c.x + o, if p.1 { c.y + half - deep } else { c.y - half + deep })
+        if p.4 { at[p.3].1 = q } else { at[p.3].0 = q }
+    }
+    // Two boxes nearly in line get a straight link rather than a wiggle.
+    for i in 0..n {
+        let (a, b) = ends[i]
+        if scene.edges[i].waypoints.len() != 2 || scene.edges[i].self_loop { continue }
+        if !(sites[a].flat() && sites[b].flat()) { continue }
+        let shared = false
+        for p in ports {
+            for q in ports { if p.3 == i && q.3 != i && p.0 == q.0 && p.1 == q.1 { shared = true } }
+        }
+        let least = if across { std.num.min(sites[a].h, sites[b].h) } else { std.num.min(sites[a].w, sites[b].w) }
+        if !shared && std.f32.abs(at[i].0.x - at[i].1.x) < least * 0.3 { at[i].0.x = at[i].1.x }
+    }
+    let ink = k.line()
+    for i in 0..n {
+        let e: view mermaid.LayoutEdge = scene.edges[i]
+        let l: view Link = links[i]
+        if l.hidden || e.waypoints.len() < 2 { continue }
+        let w: f32 = if l.thick { 2.4 } else { 1.25 }
+        let color = if l.thick { k.tone(0.75) } else { ink }
+        let first = p2(0.0, 0.0)
+        let last = p2(0.0, 0.0)
+        let u0 = p2(0.0, 1.0)
+        let u1 = p2(0.0, 1.0)
+        let bowed = false
+        if e.self_loop {
+            let m = e.waypoints.len()
+            first = p2(e.waypoints[0].x, e.waypoints[0].y)
+            last = p2(e.waypoints[m - 1].x, e.waypoints[m - 1].y)
+            let out: f32 = 0.0
+            for q in e.waypoints { out = std.num.max(out, q.x) }
+            let c0 = p2(out + 12.0, first.y - 12.0)
+            let c1 = p2(out + 12.0, last.y + 12.0)
+            u0 = toward(c0, first)
+            u1 = toward(c1, last)
+            d.move_to(p2(first.x - u0.x * room_for(l.tail), first.y - u0.y * room_for(l.tail)))
+            d.curve_to(c0, c1, p2(last.x - u1.x * room_for(l.head), last.y - u1.y * room_for(l.head)))
+        } else {
+            let (p, q) = at[i]
+            let pts: Vec<P2> = [p]
+            for j in 1..e.waypoints.len() - 1 {
+                // Past a row of boxes the link runs straight, so it stays clear of them.
+                let c = flip(p2(e.waypoints[j].x, e.waypoints[j].y), across)
+                let lo = c.y
+                let hi = c.y
+                for z in 0..scene.nodes.len() {
+                    let a = flip(p2(sites[z].x, sites[z].y), across)
+                    let b = flip(p2(sites[z].x + sites[z].w, sites[z].y + sites[z].h), across)
+                    if std.f32.abs((a.y + b.y) / 2.0 - c.y) < 3.0 {
+                        lo = std.num.min(lo, a.y)
+                        hi = std.num.max(hi, b.y)
+                    }
+                }
+                if hi - lo < 2.0 { pts.push(c) } else if q.y >= p.y {
+                    pts.push(p2(c.x, lo))
+                    pts.push(p2(c.x, hi))
+                } else {
+                    pts.push(p2(c.x, hi))
+                    pts.push(p2(c.x, lo))
+                }
+            }
+            pts.push(q)
+            let s: f32 = if q.y >= p.y { 1.0 } else { -1.0 }
+            u0 = flip(p2(0.0, 0.0 - s), across)
+            u1 = flip(p2(0.0, s), across)
+            first = flip(p, across)
+            last = flip(q, across)
+            let twin = false
+            if e.waypoints.len() == 3 && pts.len() == 3 {
+                for j in 0..n { if j != i && ((ends[j].0 == ends[i].1 && ends[j].1 == ends[i].0) || ends[j] == ends[i]) { twin = true } }
+            }
+            if twin {
+                bowed = true
+                // Links between the same two boxes bow apart.
+                let x = pts[1].x * 4.0 / 3.0 - (p.x + q.x) / 6.0
+                let c0 = flip(p2(x, p.y + (q.y - p.y) * 0.3), across)
+                let c1 = flip(p2(x, q.y - (q.y - p.y) * 0.3), across)
+                u0 = toward(c0, first)
+                u1 = toward(c1, last)
+                d.move_to(p2(first.x - u0.x * room_for(l.tail), first.y - u0.y * room_for(l.tail)))
+                d.curve_to(c0, c1, p2(last.x - u1.x * room_for(l.head), last.y - u1.y * room_for(l.head)))
+                pts.clear()
+            } else {
+            pts[0].y += s * room_for(l.tail)
+            let z = pts.len() - 1
+            pts[z].y -= s * room_for(l.head)
+            d.move_to(flip(pts[0], across))
+            for j in 1..pts.len() {
+                let a = pts[j - 1]
+                let b = pts[j]
+                if std.f32.abs(a.x - b.x) < 0.5 { d.line_to(flip(b, across)); continue }
+                let bend = (b.y - a.y) * 0.5
+                d.curve_to(flip(p2(a.x, a.y + bend), across), flip(p2(b.x, b.y - bend), across), flip(b, across))
+            }
+            }
+        }
+        if l.dashed { d.dash(color, w, 4.0, 3.5) } else { d.stroke(color, w) }
+        d.tip(l.tail, first, u0, color, k)
+        d.tip(l.head, last, u1, color, k)
+        // Words sit on the line, which stops for them.
+        if e.label_rect is .Some(r) && !l.rows.is_empty() {
+            let mid = p2(r.x + r.w / 2.0, r.y + r.h / 2.0)
+            if e.waypoints.len() == 2 && !e.self_loop {
+                let sx = (e.waypoints[0].x + e.waypoints[1].x) / 2.0
+                let sy = (e.waypoints[0].y + e.waypoints[1].y) / 2.0
+                if std.f32.abs(sx - mid.x) < 1.0 && std.f32.abs(sy - mid.y) < 1.0 { mid = p2((first.x + last.x) / 2.0, (first.y + last.y) / 2.0) }
+            }
+            if bowed {
+                let own = p2(e.waypoints[1].x, e.waypoints[1].y)
+                bowed = false
+                for j in 0..n {
+                    if j == i || links[j].rows.is_empty() || scene.edges[j].waypoints.len() != 3 || !((ends[j].0 == ends[i].1 && ends[j].1 == ends[i].0) || ends[j] == ends[i]) { continue }
+                    if scene.edges[j].label_rect is .Some(z) {
+                        let q = scene.edges[j].waypoints[1]
+                        if std.f32.abs(q.x - own.x) < (r.w + z.w) / 2.0 && std.f32.abs(q.y - own.y) < (r.h + z.h) / 2.0 { bowed = true }
+                    }
+                }
+                if !bowed { mid = own }
+            }
+            let tall = l.rows.len().to_f32() * T_LINE * 1.3
+            let wide = r.w - 2.0
+            d.rect(mid.x - wide / 2.0, mid.y - tall / 2.0 - 1.0, wide, tall + 2.0, 4.0)
+            d.fill(k.bg)
+            d.words(l.rows, mid.x, mid.y, T_LINE, REG, 1.0, k.quiet())
+        }
+        if !l.near.is_empty() { d.word(l.near, first.x + if across { 0.0 - u0.x * 16.0 } else { 9.0 }, first.y - if across { 9.0 } else { u0.y * 13.0 }, 11.0, REG, if across && u0.x > 0.0 { 2.0 } else { 0.0 }, k.quiet()) }
+        if !l.far.is_empty() { d.word(l.far, last.x - if across { u1.x * 9.0 } else { -7.0 }, last.y - if across { 9.0 } else { u1.y * 13.0 }, 11.0, REG, if across && u1.x > 0.0 { 2.0 } else { 0.0 }, k.quiet()) }
+    }
+}
+
+/// How much of a link its end takes.
+priv fn room_for(end: u32) -> f32 { match end { 1 => 5.0, 2 => 7.0, 3 => 6.0, 4 => 11.0, 5 | 6 => 15.0, _ => 0.6 } }
+
+/// The point `along` behind `p` and `side` off the line.
+priv fn back(p: P2, u: P2, along: f32, side: f32) -> P2 { p2(p.x - u.x * along - u.y * side, p.y - u.y * along + u.x * side) }
+
+/// Draws a link's end with its point at `p`, looking along `u`.
+fn Draw.tip(mut d: Draw, end: u32, p: P2, u: P2, c: u32, k: Inks) {
+    match end {
+        1 => { d.head(p, u, c) }
+        2 => {
+            d.oval(p.x - u.x * 4.5 - 3.5, p.y - u.y * 4.5 - 3.5, 7.0, 7.0)
+            d.fill(c)
+        }
+        3 => { d.cross(p2(p.x - u.x * 6.0, p.y - u.y * 6.0), c) }
+        4 => {
+            d.move_to(back(p, u, 0.8, 0.0))
+            d.line_to(back(p, u, 11.0, 6.0))
+            d.line_to(back(p, u, 11.0, -6.0))
+            d.shut()
+            d.both(k.bg, c, 1.25)
+        }
+        5 | 6 => {
+            d.move_to(back(p, u, 0.6, 0.0))
+            d.line_to(back(p, u, 8.0, 4.4))
+            d.line_to(back(p, u, 15.4, 0.0))
+            d.line_to(back(p, u, 8.0, -4.4))
+            d.shut()
+            d.both(if end == 5 { c } else { k.bg }, c, 1.25)
+        }
+        7 => { d.vee(p2(p.x - u.x * 0.6, p.y - u.y * 0.6), u, c, 1.25) }
+        _ => {}
+    }
+}
+
+priv fn srgb(r: f32, g: f32, b: f32) -> u32 {
+    let out: u32 = 0
+    for v in [r, g, b] {
+        let c = std.num.clamp(v, 0.0, 1.0)
+        let e = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+        out = (out << 8) | (e * 255.0 + 0.5).to_u32()
+    }
+    out
+}
+
+priv fn style_for(room: f32) -> mermaid.Style {
+    mermaid.Style {
+        font_pt: T_BOX, edge_font_pt: T_LINE, title_font_pt: 14.5, max_width: room, min_scale: 0.9, padding: 3.0
+        node_spacing: 30.0, rank_spacing: 42.0, node_pad_x: 17.0, node_pad_y: 9.5, min_node_w: 56.0, min_node_h: 37.0, wrap_width: 190.0
+        ..mermaid.Style.dark()
+    }
+}
+
+/// A group's frame with its name.
+priv fn Draw.group(mut d: Draw, g: mermaid.LayoutSubgraph, rows: Vec<str>, k: Inks) {
+    d.rect(g.rect.x + 0.5, g.rect.y + 0.5, g.rect.w - 1.0, g.rect.h - 1.0, 11.0)
+    d.both(if g.style.fill is .Some(c) { srgb(c.r, c.g, c.b) } else { k.wash() }, if g.style.stroke is .Some(c) { srgb(c.r, c.g, c.b) } else { blend(k.bg, k.edge(), 0.7) }, 1.0)
+    d.words(rows, g.rect.x + 13.0, g.rect.y + 14.0 + (rows.len() - 1).to_f32() * T_LINE * 0.65, T_LINE, SEMI, 0.0, k.quiet())
+}
+
+priv fn Draw.poly(mut d: Draw, pts: Vec<P2>) {
+    d.move_to(pts[0])
+    for i in 1..pts.len() { d.line_to(pts[i]) }
+    d.shut()
+}
+
+/// Outlines a box of any flowchart shape.
+priv fn Draw.shape(mut d: Draw, s: mermaid.NodeShape, r: mermaid.Rect, fill: u32, edge: u32, w: f32) {
+    let x = r.x + 0.5
+    let y = r.y + 0.5
+    let rw = r.w - 1.0
+    let rh = r.h - 1.0
+    match s {
+        .Rounded => { d.rect(x, y, rw, rh, 13.0) }
+        .Stadium => { d.rect(x, y, rw, rh, 1000.0) }
+        .Circle => { d.oval(x, y, rw, rh) }
+        .DoubleCircle => {
+            d.oval(x, y, rw, rh)
+            d.both(fill, edge, w)
+            d.oval(x + 4.0, y + 4.0, rw - 8.0, rh - 8.0)
+        }
+        .Subroutine => {
+            d.rect(x, y, rw, rh, 5.0)
+            d.both(fill, edge, w)
+            d.move_to(p2(x + 8.0, y))
+            d.line_to(p2(x + 8.0, y + rh))
+            d.move_to(p2(x + rw - 8.0, y))
+            d.line_to(p2(x + rw - 8.0, y + rh))
+            d.stroke(edge, w)
+            return
+        }
+        .Cylinder => {
+            let c: f32 = 6.5
+            let k: f32 = c * 1.34
+            d.move_to(p2(x, y + c))
+            d.curve_to(p2(x, y + c - k), p2(x + rw, y + c - k), p2(x + rw, y + c))
+            d.line_to(p2(x + rw, y + rh - c))
+            d.curve_to(p2(x + rw, y + rh - c + k), p2(x, y + rh - c + k), p2(x, y + rh - c))
+            d.shut()
+            d.both(fill, edge, w)
+            d.move_to(p2(x, y + c))
+            d.curve_to(p2(x, y + c + k), p2(x + rw, y + c + k), p2(x + rw, y + c))
+            d.stroke(edge, w)
+            return
+        }
+        .Diamond => {
+            // Slightly blunt corners, like the rounded boxes around it.
+            let c = p2(x + rw / 2.0, y + rh / 2.0)
+            let v: [P2; 4] = [p2(c.x, y), p2(x + rw, c.y), p2(c.x, y + rh), p2(x, c.y)]
+            for i in 0..4 {
+                let a = v[(i + 3) % 4]
+                let b = v[i]
+                let q = v[(i + 1) % 4]
+                let ua = toward(b, a)
+                let ub = toward(b, q)
+                let p = p2(b.x + ua.x * 5.0, b.y + ua.y * 5.0)
+                if i == 0 { d.move_to(p) } else { d.line_to(p) }
+                d.curve_to(p2(b.x + ua.x * 1.6, b.y + ua.y * 1.6), p2(b.x + ub.x * 1.6, b.y + ub.y * 1.6), p2(b.x + ub.x * 5.0, b.y + ub.y * 5.0))
+            }
+            d.shut()
+        }
+        .Hexagon => { d.poly([p2(x + rh * 0.28, y), p2(x + rw - rh * 0.28, y), p2(x + rw, y + rh / 2.0), p2(x + rw - rh * 0.28, y + rh), p2(x + rh * 0.28, y + rh), p2(x, y + rh / 2.0)]) }
+        .Asymmetric => { d.poly([p2(x, y), p2(x + rw, y), p2(x + rw, y + rh), p2(x, y + rh), p2(x + rh * 0.35, y + rh / 2.0)]) }
+        .Parallelogram => { d.poly([p2(x + rh * 0.3, y), p2(x + rw, y), p2(x + rw - rh * 0.3, y + rh), p2(x, y + rh)]) }
+        .ParallelogramAlt => { d.poly([p2(x, y), p2(x + rw - rh * 0.3, y), p2(x + rw, y + rh), p2(x + rh * 0.3, y + rh)]) }
+        .Trapezoid => { d.poly([p2(x + rh * 0.3, y), p2(x + rw - rh * 0.3, y), p2(x + rw, y + rh), p2(x, y + rh)]) }
+        .TrapezoidAlt => { d.poly([p2(x, y), p2(x + rw, y), p2(x + rw - rh * 0.3, y + rh), p2(x + rh * 0.3, y + rh)]) }
+        _ => { d.rect(x, y, rw, rh, 8.0) }
+    }
+    d.both(fill, edge, w)
+}
+
+priv fn end_kind(h: mermaid.ArrowHead) -> u32 { match h { .None => 0, .Normal => 1, .Circle => 2, .Cross => 3 } }
+
+fn flowchart(src: str, k: Inks, w: Widths, room: f32) -> Option<Draw> {
+    let r = try mermaid.parse(src)
+    let .Some(tree) = r.ok() else { return .None }
+    let rule = Ruler { w: Widths { adv: w.adv.clone() } }
+    let q = try mermaid.layout_with(tree, style_for(room), rule)
+    let .Some(scene) = q.ok() else { return .None }
+    // Words on the links ask for longer links.
+    let across = scene.dir is .Right || scene.dir is .Left
+    let long: f32 = 42.0
+    for e in scene.edges {
+        if e.label_lines.is_empty() || e.self_loop { continue }
+        long = std.num.max(long, if across { std.num.min(widest(w, e.label_lines, T_LINE, REG), 150.0) + 44.0 } else { e.label_lines.len().to_f32() * 15.6 + 38.0 })
+    }
+    if long > 42.0 {
+        let q = try mermaid.parse(src)
+        let .Some(tree) = q.ok() else { return .None }
+        let q = try mermaid.layout_with(tree, mermaid.Style { rank_spacing: long, ..style_for(room) }, rule)
+        let .Some(again) = q.ok() else { return .None }
+        if again.dir == scene.dir { scene = move again }
+    }
+    let d = Draw { w: scene.width, h: scene.height }
+    if scene.title is .Some(t) { d.word(t, scene.width / 2.0, 14.0, 14.5, SEMI, 1.0, k.fg) }
+    for g in scene.subgraphs { d.group(g, g.title_lines, k) }
+    let links: Vec<Link> = []
+    for e in scene.edges {
+        links.push(Link { rows: e.label_lines.clone(), dashed: e.line is .Dotted, thick: e.line is .Thick, hidden: e.line is .Invisible, tail: end_kind(e.head_from), head: end_kind(e.head_to) })
+    }
+    wire(mut d, scene, links, [], k)
+    for v in scene.nodes {
+        // Questions carry the accent; everything else stays quiet.
+        let ask = v.shape is .Diamond
+        let fill = if v.style.fill is .Some(c) { srgb(c.r, c.g, c.b) } else if ask { k.tint() } else { k.box() }
+        let edge = if v.style.stroke is .Some(c) { srgb(c.r, c.g, c.b) } else if ask { blend(k.bg, k.accent, 0.75) } else { k.edge() }
+        let text = k.fg
+        if v.style.text_color is .Some(c) { text = srgb(c.r, c.g, c.b) } else if v.style.fill is .Some(c) {
+            text = if c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 > 0.32 { 0x1A1A18 } else { 0xF4F4F2 }
+        }
+        d.shape(v.shape, v.rect, fill, edge, std.num.clamp(v.style.stroke_width ?? 1.0, 0.5, 4.0))
+        let lean: f32 = if v.shape is .Asymmetric { v.rect.h * 0.14 } else { 0.0 }
+        let drop: f32 = if v.shape is .Cylinder { 4.0 } else { 0.0 }
+        d.words(v.lines, v.rect.x + v.rect.w / 2.0 + lean, v.rect.y + v.rect.h / 2.0 + drop, T_BOX, REG, 1.0, text)
+    }
+    .Some(d)
+}
+
+// ---- Boxes placed for class and state diagrams
+
+/// 0 class, 1 state, 2 start, 3 end, 4 choice, 5 bar, 6 note.
+struct Tile {
+    id: str = ""
+    kind: u32 = 0
+    name: Vec<str> = []
+    /// `«interface»` above a class's name.
+    kin: str = ""
+    fields: Vec<str> = []
+    calls: Vec<str> = []
+    /// Group it lies in, one past its index; 0 is none.
+    group: u64 = 0
+    w: f32 = 0.0
+    h: f32 = 0.0
+}
+
+struct Group { id: str, name: str, parent: u64 = 0 }
+
+priv fn put_group(mut out: str, nodes: Vec<Tile>, groups: Vec<Group>, g: u64, unit: f32) {
+    for i in 0..nodes.len() {
+        if nodes[i].group != g { continue }
+        let n: view Tile = nodes[i]
+        let (l, r): (str, str) = if n.kind == 2 || n.kind == 3 { ("((", "))") } else if n.kind == 4 { ("{", "}") } else { ("[", "]") }
+        out.push("n$i$l\"@$i")
+        for _ in 1..std.num.max((n.h / unit).ceil().to_u64(), 1) { out.push("<br/>@$i") }
+        out.push("\"$r\n")
+    }
+    for i in 0..groups.len() {
+        if groups[i].parent != g { continue }
+        out.push("subgraph s$i [\"@${nodes.len() + i}\"]\n")
+        put_group(mut out, nodes, groups, i + 1, unit)
+        out.push("end\n")
+    }
+}
+
+priv fn end_name(i: u64, many: u64) -> str { if i < many { "n$i" } else { "s${i - many}" } }
+
+/// Places boxes of known sizes. A link end past the last box is a group.
+priv fn arrange(nodes: Vec<Tile>, groups: Vec<Group>, links: Vec<Link>, dir: str, w: Widths, room: f32) -> Option<mermaid.Scene> {
+    let src = "flowchart $dir\n"
+    // A label holds at most 64 lines, so the tallest box sets the size of one.
+    let unit: f32 = 4.0
+    for n in nodes { unit = std.num.max(unit, n.h / 60.0) }
+    put_group(mut src, nodes, groups, 0, unit)
+    let room_y: f32 = 46.0
+    let room_x: f32 = 46.0
+    for l in links {
+        let ends: f32 = if l.near.is_empty() && l.far.is_empty() { 0.0 } else { 24.0 }
+        if !l.rows.is_empty() || ends > 0.0 {
+            room_y = std.num.max(room_y, l.rows.len().to_f32() * 15.6 + 38.0 + ends)
+            room_x = std.num.max(room_x, std.num.min(widest(w, l.rows, T_LINE, REG), 150.0) + 44.0 + ends * 1.6)
+        }
+    }
+    let sizes: Vec<f32> = []
+    for n in nodes { sizes.push(n.w) }
+    for g in groups { sizes.push(w.of(g.name, T_LINE, SEMI)) }
+    let many = nodes.len()
+    for i in 0..links.len() {
+        let l: view Link = links[i]
+        src.push(end_name(l.a, many))
+        if l.rows.is_empty() { src.push(" --> ") } else {
+            let k = sizes.len()
+            sizes.push(widest(w, l.rows, T_LINE, REG))
+            src.push(" -->|\"@$k")
+            for _ in 1..(l.rows.len().to_f32() * T_LINE * 1.3 / 10.0).ceil().to_u64() { src.push("<br/>@$k") }
+            src.push("\"| ")
+        }
+        src.push("${end_name(l.b, many)}\n")
+    }
+    let r = try mermaid.parse(src)
+    let .Some(tree) = r.ok() else { return .None }
+    let style = mermaid.Style {
+        font_pt: unit, edge_font_pt: T_LINE, title_font_pt: unit, node_pad_x: 0.0, node_pad_y: 0.0, min_node_w: 8.0, min_node_h: 8.0
+        wrap_width: 4000.0, node_spacing: 34.0, rank_spacing: if dir == "LR" || dir == "RL" { room_x } else { room_y }, ..style_for(room)
+    }
+    let rule = Ruler { w: Widths {}, sizes: move sizes, unit }
+    let q = try mermaid.layout_with(tree, style, rule)
+    let .Some(scene) = q.ok() else { return .None }
+    // Too wide for the page, it runs down instead.
+    if scene.turned { return arrange(nodes, groups, links, if dir == "RL" { "BT" } else { "TB" }, w, room) }
+    if scene.edges.len() != links.len() || scene.nodes.len() != nodes.len() { return .None }
+    .Some(scene)
+}
+
+priv fn key_no(key: str) -> u64 {
+    let v: u64 = 0
+    for i in 1..key.len() { v = v * 10 + (key.byte(i) - '0').to_u64() }
+    v
+}
+
+const ROW: f32 = 18.5
+
+/// Draws placed boxes.
+priv fn paint_nodes(scene: mermaid.Scene, nodes: Vec<Tile>, groups: Vec<Group>, links: Vec<Link>, k: Inks, w: Widths) -> Draw {
+    let d = Draw { w: scene.width, h: scene.height }
+    for g in scene.subgraphs { d.group(g, [groups[key_no(g.key)].name.clone()], k) }
+    let dots: Vec<f32> = []
+    for v in scene.nodes { dots.push(match nodes[key_no(v.key)].kind { 2 => 14.0, 3 => 17.4, _ => 0.0 }) }
+    wire(mut d, scene, links, dots, k)
+    for v in scene.nodes {
+        let n: view Tile = nodes[key_no(v.key)]
+        let r = v.rect
+        let cx = r.x + r.w / 2.0
+        let cy = r.y + r.h / 2.0
+        match n.kind {
+            1 => {
+                d.shape(.Rounded, r, k.box(), k.edge(), 1.0)
+                if n.fields.is_empty() { d.words(n.name, cx, cy, T_BOX, REG, 1.0, k.fg) } else {
+                    let top = n.name.len().to_f32() * T_BOX * 1.3 + 12.0
+                    d.words(n.name, cx, r.y + top / 2.0 + 1.0, T_BOX, MED, 1.0, k.fg)
+                    d.move_to(p2(r.x + 1.0, half_px(r.y + top) + 0.5))
+                    d.line_to(p2(r.x + r.w - 1.0, half_px(r.y + top) + 0.5))
+                    d.stroke(k.edge(), 1.0)
+                    d.words(n.fields, cx, (r.y + top + r.y + r.h) / 2.0, T_LINE, REG, 1.0, k.quiet())
+                }
+            }
+            2 => {
+                d.oval(cx - 7.0, cy - 7.0, 14.0, 14.0)
+                d.fill(k.tone(0.85))
+            }
+            3 => {
+                d.oval(cx - 8.0, cy - 8.0, 16.0, 16.0)
+                d.both(k.bg, k.tone(0.85), 1.4)
+                d.oval(cx - 4.5, cy - 4.5, 9.0, 9.0)
+                d.fill(k.accent)
+            }
+            4 => { d.shape(.Diamond, r, k.tint(), blend(k.bg, k.accent, 0.75), 1.0) }
+            5 => {
+                d.rect(r.x, cy - 2.5, r.w, 5.0, 2.5)
+                d.fill(k.tone(0.75))
+            }
+            6 => {
+                d.shape(.Rect, r, k.tint(), blend(k.bg, k.accent, 0.4), 1.0)
+                d.words(n.name, cx, cy, T_LINE, REG, 1.0, k.tone(0.85))
+            }
+            _ => {
+                d.rect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0)
+                d.both(k.box(), k.edge(), 1.0)
+                let head: f32 = if n.kin.is_empty() { 32.0 } else { 46.0 }
+                if n.fields.is_empty() && n.calls.is_empty() { head = r.h }
+                if !n.kin.is_empty() { d.word(n.kin, cx, r.y + head / 2.0 - 8.5, 11.0, REG, 1.0, k.quiet()) }
+                d.words(n.name, cx, r.y + head / 2.0 + if n.kin.is_empty() { 0.0 } else { 7.5 }, T_BOX, SEMI, 1.0, k.fg)
+                let y = r.y + head
+                for part in 0..2 {
+                    let rows: Vec<str> = if part == 0 { n.fields.clone() } else { n.calls.clone() }
+                    if rows.is_empty() { continue }
+                    d.move_to(p2(r.x + 1.0, half_px(y) + 0.5))
+                    d.line_to(p2(r.x + r.w - 1.0, half_px(y) + 0.5))
+                    d.stroke(k.edge(), 1.0)
+                    y += 6.0
+                    for t in rows {
+                        // Visibility marks line up in their own narrow column.
+                        let sign = t.starts_with("+") || t.starts_with("-") || t.starts_with("#") || t.starts_with("~")
+                        let body: view str = if sign { t[1..] } else { t }
+                        if sign {
+                            let s: view str = t[..1]
+                            d.word(if s == "-" { "−" } else { s.to_owned() }, r.x + 16.0, y + ROW / 2.0, 12.5, REG, 1.0, k.accent)
+                        }
+                        d.word(body.trim(), r.x + 25.0, y + ROW / 2.0, 12.5, REG, 0.0, k.tone(0.85))
+                        y += ROW
+                    }
+                    y += 6.0
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn node(mut all: Vec<Tile>, id: str, kind: u32, group: u64) -> u64 {
+    for i in 0..all.len() { if all[i].id == id { return i } }
+    all.push(Tile { id: id.clone(), kind, name: [entities(generic(id))], group })
+    all.len() - 1
+}
+
+/// `List~int~` is Mermaid's `List<int>`.
+priv fn generic(t: str) -> str {
+    let out: str = ""
+    let open = false
+    let first = true
+    for part in t.split("~") {
+        if !first {
+            // A leading `~` is the package mark, not a type.
+            if out.is_empty() { out.push("~") } else {
+                out.push(if open { ">" } else { "<" })
+                open = !open
+            }
+        }
+        out.push(part)
+        first = false
+    }
+    out
+}
+
+priv fn member(mut n: Tile, raw: str) {
+    let t = raw.trim()
+    if t.is_empty() { return }
+    if t.starts_with("<<") && t.ends_with(">>") {
+        let v: view str = t[2..t.len() - 2]
+        n.kin = "«${v.trim()}»"
+        return
+    }
+    let s = entities(generic(t))
+    if s.ends_with("*") || s.ends_with("$$") { let v: view str = s[..s.len() - 1]; s = v.trim() }
+    if s.contains("(") { n.calls.push(s) } else { n.fields.push(s) }
+}
+
+/// Splits `A "1" <|-- "*" B` around its line.
+priv fn relation(t: str) -> Option<(str, str, Link)> {
+    let quoted = false
+    let i: u64 = 0
+    let n = t.len()
+    while i + 1 < n {
+        let c = t.byte(i)
+        if c == '"' { quoted = !quoted }
+        if !quoted && (c == '-' || c == '.') && t.byte(i + 1) == c { break }
+        i += 1
+    }
+    if i + 1 >= n { return .None }
+    let l = Link { dashed: t.byte(i) == '.' }
+    let a = i
+    let b = i + 2
+    if i >= 2 && t.byte(i - 1) == '|' && t.byte(i - 2) == '<' { a = i - 2; l.tail = 4 }
+    else if i >= 1 && t.byte(i - 1) == '<' { a = i - 1; l.tail = 7 }
+    else if i >= 1 && t.byte(i - 1) == '*' { a = i - 1; l.tail = 5 }
+    else if i >= 2 && t.byte(i - 1) == 'o' && t.byte(i - 2) == ' ' { a = i - 1; l.tail = 6 }
+    if b + 1 < n && t.byte(b) == '|' && t.byte(b + 1) == '>' { b += 2; l.head = 4 }
+    else if b < n && t.byte(b) == '>' { b += 1; l.head = 7 }
+    else if b < n && t.byte(b) == '*' { b += 1; l.head = 5 }
+    else if b + 1 < n && t.byte(b) == 'o' && t.byte(b + 1) == ' ' { b += 1; l.head = 6 }
+    let lv: view str = t[..a]
+    let rv: view str = t[b..]
+    let left = lv.trim()
+    let right = rv.trim()
+    if left.ends_with("\"") {
+        let v: view str = left[..left.len() - 1]
+        let .Some(p) = cut_at(v, "\"") else { return .None }
+        l.near = p.1
+        left = p.0
+    }
+    if right.starts_with("\"") {
+        let v: view str = right[1..]
+        let .Some(p) = cut_at(v, "\"") else { return .None }
+        l.far = p.0
+        right = p.1
+    }
+    if left.is_empty() || right.is_empty() || left.contains(" ") || right.contains(" ") { return .None }
+    .Some((left, right, l))
+}
+
+fn classes(src: str, k: Inks, w: Widths, room: f32) -> Option<Draw> {
+    let lines = diagram_lines(src)
+    let all: Vec<Tile> = []
+    let links: Vec<Link> = []
+    let groups: Vec<Group> = []
+    let dir: str = "TB"
+    let inside: Option<u64> = .None
+    let group: u64 = 0
+    for li in 1..lines.len() {
+        let t: str = lines[li].clone()
+        if inside is .Some(i) {
+            if t == "}" { inside = .None } else { member(mut all[i], t) }
+            continue
+        }
+        if t == "}" { if group == 0 { return .None }; group = groups[group - 1].parent; continue }
+        if tail_of(t, "direction") is .Some(r) { dir = r; continue }
+        if t.starts_with("classDef ") || t.starts_with("cssClass ") || t.starts_with("style ") || t.starts_with("click ") || t.starts_with("link ") || t.starts_with("callback ") { continue }
+        if tail_of(t, "namespace") is .Some(r) {
+            let .Some(p) = cut_at(r, "{") else { return .None }
+            groups.push(Group { id: p.0.clone(), name: p.0, parent: group })
+            group = groups.len()
+            continue
+        }
+        if tail_of(t, "class") is .Some(r) {
+            let body: str = r.clone()
+            let opens = body.ends_with("{")
+            let closes = body.ends_with("}")
+            let within: str = ""
+            if cut_at(body, "{") is .Some(p) { body = p.0; within = p.1 }
+            if cut_at(body, ":::") is .Some(p) { body = p.0 }
+            let label: str = ""
+            if cut_at(body, "[\"") is .Some(p) {
+                body = p.0
+                let q = cut_at(p.1, "\"]") ?? (p.1.clone(), "")
+                label = q.0
+            }
+            if body.is_empty() || body.contains(" ") { return .None }
+            let i = node(mut all, body, 0, group)
+            if group != 0 { all[i].group = group }
+            if !label.is_empty() { all[i].name = [entities(label)] }
+            if opens { inside = .Some(i) }
+            if closes { for m in within.replace("}", "").split(";") { member(mut all[i], m) } }
+            continue
+        }
+        if t.starts_with("<<") {
+            let .Some(p) = cut_at(t, ">>") else { return .None }
+            let v: view str = p.0[2..]
+            all[node(mut all, p.1, 0, group)].kin = "«${v.trim()}»"
+            continue
+        }
+        if tail_of(t, "note") is .Some(r) {
+            let to: str = ""
+            let text: str = r.clone()
+            if tail_of(r, "for") is .Some(q) {
+                let .Some(p) = cut_at(q, " ") else { return .None }
+                to = p.0
+                text = p.1
+            }
+            all.push(Tile { kind: 6, name: w.wrap(entities(unquote(text)), T_LINE, REG, 180.0) })
+            let at = all.len() - 1
+            if !to.is_empty() { links.push(Link { a: node(mut all, to, 0, group), b: at, dashed: true }) }
+            continue
+        }
+        let (line, label) = cut_at(t, " : ") ?? (t.clone(), "")
+        if relation(line) is .Some(p) {
+            let l = p.2
+            l.a = node(mut all, p.0, 0, group)
+            l.b = node(mut all, p.1, 0, group)
+            if !label.is_empty() { l.rows = w.wrap(entities(label), T_LINE, REG, 160.0) }
+            links.push(l)
+            continue
+        }
+        if cut_at(t, ":") is .Some(p) {
+            if relation(p.0) is .Some(q) {
+                let l = q.2
+                l.a = node(mut all, q.0, 0, group)
+                l.b = node(mut all, q.1, 0, group)
+                l.rows = w.wrap(entities(p.1), T_LINE, REG, 160.0)
+                links.push(l)
+                continue
+            }
+            if p.0.contains(" ") || p.0.is_empty() { return .None }
+            member(mut all[node(mut all, p.0, 0, group)], p.1)
+            continue
+        }
+        return .None
+    }
+    if inside is .Some(_) || group != 0 || all.is_empty() || all.len() > 120 || links.len() > 300 { return .None }
+    for i in 0..all.len() {
+        let rows = all[i].fields.len() + all[i].calls.len()
+        if all[i].kind == 6 {
+            all[i].w = widest(w, all[i].name, T_LINE, REG) + 24.0
+            all[i].h = all[i].name.len().to_f32() * T_LINE * 1.3 + 14.0
+            continue
+        }
+        let wide = std.num.max(widest(w, all[i].name, T_BOX, SEMI), w.of(all[i].kin, 11.0, REG)) + 36.0
+        wide = std.num.max(wide, std.num.max(widest(w, all[i].fields, 12.5, REG), widest(w, all[i].calls, 12.5, REG)) + 42.0)
+        all[i].w = std.num.max(wide, 90.0)
+        let h: f32 = if all[i].kin.is_empty() { 32.0 } else { 46.0 }
+        if rows == 0 { h += 8.0 }
+        if !all[i].fields.is_empty() { h += 12.0 }
+        if !all[i].calls.is_empty() { h += 12.0 }
+        all[i].h = h + rows.to_f32() * ROW
+    }
+    let .Some(scene) = arrange(all, groups, links, dir, w, room) else { return .None }
+    .Some(paint_nodes(scene, all, groups, links, k, w))
+}
+
+fn state_chart(src: str, k: Inks, w: Widths, room: f32) -> Option<Draw> {
+    let lines = diagram_lines(src)
+    let all: Vec<Tile> = []
+    let links: Vec<Link> = []
+    // Links name their ends until every group is known.
+    let named: Vec<(str, str)> = []
+    let groups: Vec<Group> = []
+    let dir: str = "TB"
+    let group: u64 = 0
+    let note: Option<u64> = .None
+    let first = true
+    for t in lines {
+        if first { first = false; continue }
+        if note is .Some(i) {
+            if t == "end note" { note = .None } else { for r in move w.wrap(entities(t), T_LINE, REG, 180.0) { all[i].name.push(move r) } }
+            continue
+        }
+        if t == "}" { if group == 0 { return .None }; group = groups[group - 1].parent; continue }
+        if t == "--" { return .None }
+        if tail_of(t, "direction") is .Some(r) { if group == 0 { dir = r }; continue }
+        if t.starts_with("classDef ") || t.starts_with("class ") || t.starts_with("style ") || t == "hide empty description" { continue }
+        if tail_of(t, "note") is .Some(r) {
+            let (head, text) = cut_at(r, ":") ?? (r.clone(), "")
+            let who = tail_of(head, "right of") ?? tail_of(head, "left of") ?? ""
+            if who.is_empty() { return .None }
+            let id = "note ${all.len()}"
+            all.push(Tile { id: id.clone(), kind: 6, name: if text.is_empty() { [] } else { w.wrap(entities(text), T_LINE, REG, 180.0) }, group })
+            named.push((who, id))
+            links.push(Link { dashed: true })
+            if text.is_empty() { note = .Some(all.len() - 1) }
+            continue
+        }
+        if tail_of(t, "state") is .Some(r) {
+            let body: str = r.clone()
+            let opens = body.ends_with("{")
+            if opens { let v: view str = body[..body.len() - 1]; body = v.trim() }
+            let label: str = ""
+            if body.starts_with("\"") {
+                let .Some(p) = cut_at(body, "\" as ") else { return .None }
+                let v: view str = p.0[1..]
+                label = v.to_owned()
+                body = p.1
+            }
+            let kind: u32 = 1
+            if cut_at(body, "<<") is .Some(p) {
+                kind = if p.1.starts_with("choice") { 4 } else if p.1.starts_with("fork") || p.1.starts_with("join") { 5 } else { return .None }
+                body = p.0
+            }
+            if cut_at(body, ":") is .Some(p) { body = p.0; label = p.1 }
+            if body.is_empty() || body.contains(" ") { return .None }
+            if opens {
+                groups.push(Group { id: body.clone(), name: if label.is_empty() { body } else { label }, parent: group })
+                group = groups.len()
+                continue
+            }
+            let i = node(mut all, body, kind, group)
+            all[i].kind = kind
+            if !label.is_empty() { all[i].name = w.wrap(entities(label), T_BOX, REG, 180.0) }
+            continue
+        }
+        if cut_at(t, "-->") is .Some(p) {
+            let (to, label) = cut_at(p.1, ":") ?? (p.1.clone(), "")
+            let from: str = p.0
+            if from == "[*]" { from = "start $group"; let _ = node(mut all, from, 2, group) }
+            if to == "[*]" { to = "end $group"; let _ = node(mut all, to, 3, group) }
+            named.push((from, to))
+            links.push(Link { head: 1, rows: if label.is_empty() { [] } else { w.wrap(entities(label), T_LINE, REG, 160.0) } })
+            // Placed where they are first spoken of.
+            for id in [named[named.len() - 1].0.clone(), named[named.len() - 1].1.clone()] {
+                if id.is_empty() { return .None }
+                let known = false
+                for g in groups { if g.id == id { known = true } }
+                for g in lines { if g.starts_with("state $id ") && g.ends_with("{") { known = true } }
+                if !known { let _ = node(mut all, id, 1, group) }
+            }
+            continue
+        }
+        if cut_at(t, ":") is .Some(p) {
+            if p.0.contains(" ") || p.0.is_empty() { return .None }
+            let i = node(mut all, p.0, 1, group)
+            for r in move w.wrap(entities(p.1), T_LINE, REG, 200.0) { all[i].fields.push(move r) }
+            continue
+        }
+        if t.contains(" ") { return .None }
+        let _ = node(mut all, t, 1, group)
+    }
+    if group != 0 || note is .Some(_) || all.is_empty() || all.len() > 160 || links.len() > 300 { return .None }
+    for i in 0..links.len() {
+        for side in 0..2 {
+            let id: view str = if side == 0 { named[i].0 } else { named[i].1 }
+            let at: u64 = 0xFFFF
+            for j in 0..all.len() { if all[j].id == id { at = j } }
+            for j in 0..groups.len() { if groups[j].id == id { at = all.len() + j } }
+            if at == 0xFFFF { return .None }
+            if side == 0 { links[i].a = at } else { links[i].b = at }
+        }
+    }
+    for i in 0..all.len() {
+        let (nw, nh): (f32, f32) = match all[i].kind {
+            2 => (14.0, 14.0)
+            3 => (16.0, 16.0)
+            4 => (10.0, 10.0)
+            5 => (90.0, 10.0)
+            6 => (widest(w, all[i].name, T_LINE, REG) + 24.0, all[i].name.len().to_f32() * T_LINE * 1.3 + 14.0)
+            _ => {
+                let more: f32 = if all[i].fields.is_empty() { 0.0 } else { all[i].fields.len().to_f32() * T_LINE * 1.3 + 14.0 }
+                let top: f32 = all[i].name.len().to_f32() * T_BOX * 1.3 + if more > 0.0 { 12.0 } else { 20.0 }
+                (std.num.max(std.num.max(widest(w, all[i].name, T_BOX, MED), widest(w, all[i].fields, T_LINE, REG)) + 34.0, 60.0), top + more)
+            }
+        }
+        all[i].w = nw
+        all[i].h = nh
+    }
+    let .Some(scene) = arrange(all, groups, links, dir, w, room) else { return .None }
+    .Some(paint_nodes(scene, all, groups, links, k, w))
+}

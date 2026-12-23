@@ -1,0 +1,156 @@
+/// The section rail: a tick for each heading at the right edge, and the headings themselves while the
+/// pointer is there.
+namespace writer
+
+/// Lines with a heading of the first three levels, kept up to date through edits.
+pub struct Heads {
+    pub lines: Vec<u64> = []
+    pub rev: u64 = 0
+    pub born: u64 = 0
+    /// Lines of the document when they were found.
+    pub count: u64 = 0
+    pub open: bool = false
+    pub scroll: f32 = 0.0
+}
+
+/// Fewer headings need no map.
+pub const RAIL_MIN: u64 = 5
+const RAIL_ROW: f32 = 24.0
+const RAIL_W: f32 = 260.0
+/// Room for the scroll thumb right of the ticks.
+const RAIL_RIGHT: f32 = 12.0
+
+/// The first of `v` that is at least `line`.
+priv fn first_from(v: Vec<u64>, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if v[m] < line { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+
+priv fn is_section(l: Line) -> bool {
+    if l.state != 0 || l.text.is_empty() || (l.text.byte(0) != '#' && l.text.byte(0) != ' ') { return false }
+    let b = classify(0, l.text)
+    b.kind == .Heading && b.level <= 3 && b.body < l.text.len()
+}
+
+/// Looks again only at the lines that changed.
+pub fn Heads.update(mut h: Heads, d: Doc) {
+    if h.rev == d.rev && h.born == d.born && h.count != 0 { return }
+    let n = d.lines.len()
+    let kept: Option<Kept> = if h.born == d.born && h.count != 0 { d.since(h.rev) } else { .None }
+    let lo: u64 = 0
+    let tail: u64 = 0
+    if kept is .Some(k) && k.lo + k.tail <= n {
+        lo = k.lo
+        tail = k.tail
+    }
+    let fresh: Vec<u64> = []
+    for i in lo..(n - tail) { if is_section(d.lines[i]) { fresh.push(i) } }
+    let was = h.count
+    let a = if lo == 0 { 0 } else { first_from(h.lines, lo) }
+    let b = if tail == 0 { h.lines.len() } else { first_from(h.lines, was - tail) }
+    h.rev = d.rev
+    h.born = d.born
+    h.count = n
+    if b - a == fresh.len() {
+        for i in 0..fresh.len() { h.lines[a + i] = fresh[i] }
+        if was != n { for i in b..h.lines.len() { h.lines[i] = h.lines[i] + n - was } }
+        return
+    }
+    let out: Vec<u64> = std.Vec.with_capacity(h.lines.len() + fresh.len())
+    for i in 0..a { out.push(h.lines[i]) }
+    for x in fresh { out.push(x) }
+    for i in b..h.lines.len() { out.push(h.lines[i] + n - was) }
+    h.lines = move out
+}
+
+/// The section being read: the last heading at or above where a jump puts one.
+fn App.section(a: App) -> u64 {
+    let at: u64 = 0
+    for s in a.notes[a.cur].ed.shown { if s.y <= EDGE_TOP + 32.0 { at = s.line } }
+    std.num.max(first_from(a.heads.lines, at + 1), 1) - 1
+}
+
+priv fn App.rail_h(a: App) -> f32 { a.ed_h() * 0.7 }
+
+fn App.rail_open(mut a: App, open: bool) {
+    a.heads.open = open
+    if !open { return }
+    a.heads.scroll = 0.0
+    a.rail_scroll((a.section().to_f32() + 0.5) * RAIL_ROW - a.rail_h() / 2.0)
+}
+
+fn App.rail_scroll(mut a: App, d: f32) {
+    let room = std.num.max(a.heads.lines.len().to_f32() * RAIL_ROW - (a.rail_h() - 20.0), 0.0)
+    a.heads.scroll = std.num.clamp(a.heads.scroll + d, 0.0, room)
+}
+
+fn rail(a: App, mut v: ui.View<Msg>) {
+    let n = a.heads.lines.len()
+    if n < RAIL_MIN { return }
+    let p = a.pal
+    let on = a.section()
+    v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: RAIL_RIGHT, bottom: 0.0 } }, |mut v| {
+        if a.heads.open {
+            rail_card(a, mut v, on)
+            return
+        }
+        // What does not fit is left out around the section being read.
+        let fit = std.num.min((a.rail_h() / 7.0).to_u64(), n)
+        let first = std.num.min(on - std.num.min(on, fit / 2), n - fit)
+        v.stack("zone", ui.Box { w: .Fixed(14.0), h: .Fixed(fit.to_f32() * 7.0 + 8.0) }, |mut v| {
+            for i in 0..fit {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0, 7.0 + i.to_f32() * 7.0, 8.0, 1.0), fill: p.fg.with_alpha(if first + i == on { 1.0 } else { 0.35 }), radius: 0.0 })
+            }
+            v.spacer("s", .Fill, .Fill)
+        })
+        v.on_input({ move e => match e.kind {
+            .Move => .Send(.Rail(true))
+            _ => .Pass
+        } })
+    })
+}
+
+priv fn rail_card(a: App, mut v: ui.View<Msg>, on: u64) {
+    let p = a.pal
+    let d: view Doc = a.notes[a.cur].ed.doc
+    let n = a.heads.lines.len()
+    let tall = std.num.min(n.to_f32() * RAIL_ROW + 20.0, a.rail_h())
+    let st = v.style(panel_look(a))
+    v.stack("card", ui.Box { style: st, w: .Fixed(std.num.min(RAIL_W, a.ed_w() - 24.0)), h: .Fixed(tall) }, |mut v| {
+        let first = (a.heads.scroll / RAIL_ROW).to_u64()
+        let end = std.num.min(first + (tall / RAIL_ROW).to_u64() + 2, n)
+        let at = ui.ListAt { first, end, anchor: first, top: 10.0 + first.to_f32() * RAIL_ROW - a.heads.scroll, sticky: .None, count: n }
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+            for i in first..end {
+                let l = a.heads.lines[i]
+                if l >= d.lines.len() { break }
+                let t: view str = d.lines[l].text
+                let s: view str = t[classify(0, t).body..]
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(RAIL_ROW), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+                    v.on_click(.RailTo(l))
+                    let ts = v.style(ui.Style { color: .Some(if i == on { p.accent } else { p.dim }), hover_color: .Some(if i == on { p.accent } else { p.fg }), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                    v.text_box("t", plain_text(s), .Fill, .Fixed(19.0), ts)
+                })
+            }
+        })
+    })
+    v.on_input({ move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.RailWheel(dy))
+        .Leave => .Send(.Rail(false))
+        _ => .Pass
+    } })
+}
+
+/// A heading without its marks.
+pub fn plain_text(s: str) -> str {
+    let f: Vec<u32> = std.Vec.filled(s.len(), 0)
+    inline(s, 0, mut f)
+    let kept: Vec<u8> = []
+    for i in 0..s.len() { if (f[i] & S_MARK) == 0 { kept.push(s.byte(i)) } }
+    std.text.from_utf8_lossy(kept).trim()
+}

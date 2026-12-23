@@ -1,0 +1,180 @@
+/// The list of notes that `[[` opens at the caret.
+namespace writer
+
+pub struct Complete {
+    pub open: bool = false
+    /// Where the name being typed starts, right after `[[`.
+    pub at: Pos = Pos {}
+    pub items: Vec<Item> = []
+    pub sel: u64 = 0
+    pub first: u64 = 0
+    pub wheel: f32 = 0.0
+    /// The query the items are for.
+    pub of: str = ""
+    /// Names and paths to choose from, read when the list opens.
+    pub names: Vec<str> = []
+    pub paths: Vec<str> = []
+    /// Dismissed for the `[[` at `at`, until the caret leaves it.
+    pub shut: bool = false
+}
+
+pub const COMP_ROWS: u64 = 8
+pub const COMP_MAX: u64 = 20
+pub const COMP_H: f32 = 32.0
+pub const COMP_W: f32 = 340.0
+
+/// Where the name around the caret starts when it stands in an open `[[`, outside code.
+pub fn wiki_start(t: str, col: u64) -> Option<u64> {
+    let i = col
+    while i > 0 {
+        let c = t.byte(i - 1)
+        if c == ']' || c == '#' || c == '^' || c == '|' { return .None }
+        if c == '[' {
+            if i < 2 || t.byte(i - 2) != '[' { return .None }
+            let f: Vec<u32> = std.Vec.filled(t.len(), 0)
+            inline(t, 0, mut f)
+            return if (f[i - 1] & (S_CODE | S_MATH)) != 0 { .None } else { .Some(i) }
+        }
+        i -= 1
+    }
+    .None
+}
+
+/// Opens, filters or closes the list after the text or the caret changed. Only typing opens it.
+fn App.complete(mut a: App, typed: bool) needs { std.sys.Fs } {
+    if !a.comp.open && !a.comp.shut && !typed { return }
+    let e: view Ed = a.notes[a.cur].ed
+    let p = e.head()
+    let line: view Line = e.doc.lines[p.line]
+    let one = e.doc.sels.len() == 1 && e.doc.sels[0].is_caret() && line.state == 0
+    let from: Option<u64> = if one { wiki_start(line.text, p.col) } else { .None }
+    let .Some(col) = from else {
+        a.comp = Complete {}
+        return
+    }
+    let at = pos(p.line, col)
+    if at != a.comp.at && (a.comp.open || a.comp.shut) { a.comp = Complete {} }
+    if a.comp.shut || (!a.comp.open && !typed) { return }
+    let s: view str = line.text[col..p.col]
+    let q = s.trim()
+    if !a.comp.open {
+        a.comp = Complete { open: true, at }
+        a.tree.build_index()
+        let own = a.notes[a.cur].path.clone()
+        for n in a.notes { if !n.path.is_empty() && n.path != own { a.comp.paths.push(n.path.clone()) } }
+        let near = a.comp.paths.len()
+        for r in a.tree.index {
+            let full: str = "${a.tree.root}/$r"
+            let had = full == own
+            for k in 0..near { if a.comp.paths[k] == full { had = true } }
+            if !had { a.comp.paths.push(move full) }
+        }
+        for x in a.comp.paths { a.comp.names.push(title_of(x)) }
+    } else if q == a.comp.of { return }
+    a.comp.of = q.clone()
+    let items: Vec<Item> = []
+    if q.is_empty() { for i in 0..std.num.min(a.comp.paths.len(), COMP_MAX) { items.push(file_item(a.tree.root, a.comp.paths[i])) } }
+    else {
+        let m = fuzzy.Matcher.new(.Smart)
+        // With a folder in it, the path is what is being typed.
+        let in_path = q.contains("/")
+        for r in m.rank_lines(q, if in_path { a.comp.paths.view_of() } else { a.comp.names.view_of() }, COMP_MAX, .Fuzzy) { items.push(file_item(a.tree.root, a.comp.paths[r.index])) }
+    }
+    a.comp.items = move items
+    a.comp.sel = 0
+    a.comp.first = 0
+    a.comp.wheel = 0.0
+}
+
+/// A key while the list is open. False leaves it to the editor.
+fn App.complete_key(mut a: App, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if !a.comp.open || m.cmd || m.ctrl || m.opt || m.shift { return false }
+    let n = a.comp.items.len()
+    match key {
+        .Escape => {
+            a.comp = Complete { shut: true, at: a.comp.at }
+            true
+        }
+        .Up | .Down => {
+            if n == 0 { return false }
+            let s = if key == .Down { (a.comp.sel + 1) % n } else { (a.comp.sel + n - 1) % n }
+            a.comp.sel = s
+            if s < a.comp.first { a.comp.first = s }
+            if s >= a.comp.first + COMP_ROWS { a.comp.first = s + 1 - COMP_ROWS }
+            a.comp.wheel = a.comp.first.to_f32() * COMP_H
+            true
+        }
+        .Enter | .Tab => {
+            if n == 0 { return false }
+            a.complete_with(a.comp.sel)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Puts the chosen note's name in the link, or its path when another note has the same name.
+fn App.complete_with(mut a: App, i: u64) {
+    let c = std.mem.replace(mut a.comp, Complete {})
+    if !c.open || i >= c.items.len() { return }
+    let path = c.items[i].tag.clone()
+    let name = title_of(path)
+    let twins: u64 = 0
+    for n in c.names { if n == name { twins += 1 } }
+    if twins > 1 && !a.tree.root.is_empty() && path.starts_with("${a.tree.root}/") {
+        let rel: view str = path[a.tree.root.len() + 1..]
+        let dir: view str = rel[..rel.len() - base_name(path).len()]
+        name = "$dir$name"
+    }
+    let k = a.cur
+    let p = a.notes[k].ed.head()
+    let t: view str = a.notes[k].ed.doc.lines[p.line].text
+    if p.line != c.at.line || c.at.col > p.col { return }
+    let end = p.col
+    while end < t.len() && end < p.col + 2 && t.byte(end) == ']' { end += 1 }
+    a.notes[k].ed.doc.begin(0, a.now)
+    let to = a.notes[k].ed.doc.edit(c.at, pos(p.line, end), "$name]]")
+    a.notes[k].ed.doc.sels = [Sel.at(to)]
+    a.notes[k].ed.doc.commit()
+}
+
+/// The list itself, under the name being typed, or above it near the bottom of the window.
+fn completions(a: App, mut v: ui.View<Msg>) needs { ui.WindowHost } {
+    let p = a.pal
+    let c: view Complete = a.comp
+    let e: view Ed = a.notes[a.cur].ed
+    let rows = std.num.min(c.items.len(), COMP_ROWS)
+    if rows == 0 || c.at.line >= e.doc.lines.len() { return }
+    let y: f32 = -1.0
+    for s in e.shown { if s.line == c.at.line { y = s.y } }
+    let (_, cx) = a.column()
+    let r = e.row_at(c.at)
+    let (ry, rh) = e.row_box(c.at.line, r)
+    let x = std.num.clamp(cx + e.caret_x(c.at, r) - 40.0, 10.0, std.num.max(a.ed_w() - COMP_W - 10.0, 10.0))
+    let tall = rows.to_f32() * COMP_H + 12.0
+    let top = y + ry + rh + 4.0
+    if top + tall > a.ed_h() - 8.0 && y + ry - tall - 4.0 > 8.0 { top = y + ry - tall - 4.0 }
+    v.col("comp", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: std.num.max(top, 8.0), right: 0.0, bottom: 0.0 } }, |mut v| {
+        let st = v.style(panel_look(a))
+        v.col("list", ui.Box { style: st, w: .Fixed(COMP_W), h: .Fixed(tall), pad: ui.Insets.all(6.0) }, |mut v| {
+            for i in c.first..std.num.min(c.first + COMP_ROWS, c.items.len()) {
+                let on = i == c.sel
+                let rs = v.style(ui.Style { bg: if on { .Some(p.hover) } else { .None }, hover_bg: .Some(p.hover), radius: 8.0 })
+                v.row_ix(i, ui.Box { style: rs, w: .Fill, h: .Fixed(COMP_H), align: .Center, gap: 9.0, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+                    v.on_click(.CompPick(i))
+                    draw_icon(mut v, "s", .File, 18.0, 16.0, p.dim)
+                    let ls = inked(mut v, 13.0, ui.FACE_REGULAR, p.soft)
+                    v.text_box("l", c.items[i].label, .Fill, .Fixed(19.0), ls)
+                    if !c.items[i].detail.is_empty() {
+                        let ds = v.style(ui.Style { color: .Some(p.dim), font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Right) })
+                        v.text_box("d", c.items[i].detail, .Fixed(110.0), .Fixed(17.0), ds)
+                    }
+                })
+            }
+        })
+        v.on_input({ move e => match e.kind {
+            .Wheel { dy, .. } => .Send(.CompWheel(dy))
+            _ => .Pass
+        } })
+    })
+}

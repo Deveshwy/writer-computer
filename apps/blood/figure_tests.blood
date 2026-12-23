@@ -1,0 +1,117 @@
+/// Math and diagrams.
+namespace writer
+
+priv fn lines_of(t: str) -> Doc { Doc.from_text(t) }
+
+test "figure spans" {
+    let d = lines_of("a\n$$$$x$$$$\n\n$$$$\nx\ny\n$$$$\nb\n```mermaid\ngraph TD\n  A-->B\n```\n```js\nx\n```\n$$$$\nopen")
+    let k = Kit {}
+    assert k.span_at(d, 0).kind == 0
+    let one = k.span_at(d, 1)
+    assert one.kind == 1 && one.first == 1 && one.last == 1
+    let many = k.span_at(d, 5)
+    assert many.kind == 1 && many.first == 3 && many.last == 6
+    let chart = k.span_at(d, 9)
+    assert chart.kind == 2 && chart.first == 8 && chart.last == 11
+    assert k.span_at(d, 13).kind == 0
+    // A block without its end stays text.
+    assert k.span_at(d, 16).kind == 0
+    // The caret inside asks for the source.
+    d.sels = [Sel.at(Pos { line: 5, col: 0 })]
+    assert k.figure_key(d, 3) == 1
+    assert k.figure_key(d, 8) > 1
+}
+
+priv fn drawn(t: str) -> Option<Draw> { draw_mermaid(t, Inks {}, Widths {}, 620.0) }
+
+/// Whether a drawing says `t`.
+priv fn says(d: Option<Draw>, t: str) -> bool {
+    match d {
+        .Some(q) => q.text.contains(t) && q.w > 0.0 && q.h > 0.0 && q.w < 2000.0
+        .None => false
+    }
+}
+
+test "draws flowcharts" {
+    let d = drawn("graph LR\n  A[Draft] --> B{Good?}\n  B -->|yes| C[Publish]\n  B -->|no| A")
+    assert says(d, "Draft")
+    assert says(d, "yes")
+    assert drawn("graph LR\n A[unclosed --> ").is_none()
+    assert drawn("").is_none()
+    assert drawn("mindmap\n  root").is_none()
+}
+
+test "draws sequences" {
+    let t = "sequenceDiagram\n  participant A as Alice\n  A->>+B: Hi\n  loop Each day\n    B-->>-A: Yo\n  end\n  Note over A,B: Both"
+    let d = drawn(t)
+    assert says(d, "Alice")
+    assert says(d, "Each day")
+    assert says(d, "Both")
+    assert drawn("sequenceDiagram\n  loop x\n  A->>B: open").is_none()
+    assert drawn("sequenceDiagram\n  what is this").is_none()
+}
+
+test "draws pies" {
+    let d = drawn("pie showData title Time\n  \"Work\" : 3\n  \"Rest\" : 1.5")
+    assert says(d, "Time")
+    assert says(d, "66.7%")
+    assert says(d, "1.5")
+    assert drawn("pie\n  \"Work\" : many").is_none()
+}
+
+test "draws classes" {
+    let d = drawn("classDiagram\n  class Doc {\n    +List~Line~ lines\n    +save() bool\n  }\n  Doc \"1\" *-- \"many\" Line : holds\n  <<interface>> Line")
+    assert says(d, "List<Line> lines")
+    assert says(d, "holds")
+    assert says(d, "«interface»")
+    let r = relation("A \"1\" <|.. \"*\" B")
+    assert r.is_some()
+    if r is .Some(q) {
+        assert q.0 == "A" && q.1 == "B"
+        assert q.2.tail == 4 && q.2.head == 0 && q.2.dashed
+        assert q.2.near == "1" && q.2.far == "*"
+    }
+    assert drawn("classDiagram\n  class Open {\n    +x").is_none()
+}
+
+test "draws states" {
+    let d = drawn("stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy : go\n  state Busy {\n    [*] --> Step\n  }\n  Busy --> [*]")
+    assert says(d, "Idle")
+    assert says(d, "Busy")
+    assert says(d, "go")
+    assert drawn("stateDiagram-v2\n  A --> B\n  --\n  C --> D").is_none()
+}
+
+test "colors" {
+    assert blend(0x000000, 0xFFFFFF, 0.5) == 0x808080
+    assert blend(0x102030, 0xFFFFFF, 0.0) == 0x102030
+}
+
+priv fn wide(mut f: MathFont, t: str, block: bool) -> f32 needs { Native } {
+    match typeset(mut f, t, 17.0, block) { .Some(s) => s.w, .None => -1.0 }
+}
+
+test "sets math" {
+    provide { Native } {
+        let f = MathFont {}
+        f.load()
+        if f.table.is_empty() { return }
+        assert wide(mut f, "x", false) > 5.0
+        assert wide(mut f, "x+y", false) > wide(mut f, "xy", false)
+        // A display fraction is full size, an inline one is small.
+        assert wide(mut f, "\\frac{abc}{d}", true) > wide(mut f, "\\frac{abc}{d}", false)
+        for t in ["\\sqrt[3]{x^2}", "\\sum_{i=0}^n i", "\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}", "\\begin{aligned}a&=b\\\\&=c\\end{aligned}", "\\alpha\\beta\\Gamma", "\\left(\\frac12\\right)", "\\hat{x}\\text{ if }y"] {
+            assert wide(mut f, t, true) > 5.0
+        }
+        // What is not understood is left to its source.
+        for t in ["\\foo{x}", "\\frac{a}", "{", "\\begin{matrix}a", "\\left( x", ""] {
+            assert wide(mut f, t, true) < 0.0
+        }
+        // Limits sit over and under in a block, beside the sign inline.
+        let up: f32 = 0.0
+        if typeset(mut f, "\\sum_{i=0}^n", 17.0, true) is .Some(s) { up = s.asc + s.desc }
+        if typeset(mut f, "\\sum_{i=0}^n", 17.0, false) is .Some(s) { assert s.asc + s.desc < up }
+        // A long inline formula breaks after its relations.
+        assert typeset_cut(mut f, "a = b + c = d + e = f + g", 17.0, false, 60.0).len() > 1
+    }
+}

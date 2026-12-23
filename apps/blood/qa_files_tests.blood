@@ -1,0 +1,302 @@
+/// Opening, saving and closing real files, all in temporary folders.
+namespace writer
+
+/// Bytes that make and break characters and line ends.
+priv const BYTES: [u8; 16] = [10, 13, 97, 32, 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, 0xFF, 0xEF, 0xBB, 0xBF, 0xF4, 0x8F]
+
+/// Runs a system tool and gives back what it printed.
+priv fn tool(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(args[0])
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let r: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if r is .Some(o) { o.stdout.clone() } else { "failed" }
+}
+
+/// Never `load`: that reads the real settings.
+priv fn app_in(dir: str) -> App needs { std.sys.Fs } {
+    let support: str = "$dir/support"
+    let made = try std.sys.Fs.make_dir_all(support)
+    let _ = made.ok()
+    let a = App { support }
+    a.blank()
+    a
+}
+
+priv fn write_file(path: str, text: str) needs { Native } {
+    let r = Native.save(path, text, 0)
+    assert r > 0
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []) }
+
+priv fn append(mut a: App, i: u64, t: str) {
+    let p = a.notes[i].ed.doc.end()
+    let _ = a.notes[i].ed.doc.edit(p, p, t)
+}
+
+priv fn text_of(a: App, i: u64) -> str { a.notes[i].ed.doc.to_text() }
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { all.push(e.name.clone()) }
+    all.sort()
+    std.text.join(all, " ")
+}
+
+test "a save keeps bytes it did not change" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native } {
+        let t = std.r#test.TempDir.with_prefix("writer_bytes")?
+        defer t.close_quiet()
+        let dir = t.path()
+        let raws: Vec<Vec<u8>> = [
+            [], [10], [13, 10], [13], [97, 13, 98], [97, 13, 13, 10, 98], [0xEF, 0xBB, 0xBF, 97], [0xEF, 0xBB, 0xBF], [97, 13, 10, 98, 10, 99, 13, 10],
+            [0xFF, 0xFE, 97, 0], [97, 0xC3], [0xF0, 0x9F, 0x98], [0xF4, 0x8F, 0xBE, 0x80, 10], [0xED, 0xA0, 0x80], [0xC0, 0x80, 10, 0], [97, 10, 10, 10]
+        ]
+        let r = Rng { x: 99 }
+        for _ in 0..300 {
+            let b: Vec<u8> = []
+            let n = r.next(24)
+            for _ in 0..n {
+                let k = r.next(16)
+                b.push(BYTES[k])
+            }
+            raws.push(b)
+        }
+        for raw in raws {
+            let p: str = "$dir/n.md"
+            assert Native.save(p, raw, 0) > 0
+            let a = app_in(dir)
+            a.open_note(p, false)
+            append(mut a, 0, "x")
+            assert a.save(0)
+            let b = std.sys.Fs.read(p)?
+            if b.len() != raw.len() + 1 || b[0..raw.len()] != raw { dbg(raw.clone()); dbg(b.clone()) }
+            assert b.len() == raw.len() + 1 && b[0..raw.len()] == raw
+        }
+    }
+}
+
+test "a save keeps tags, permissions and links" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.with_prefix("writer_meta")?
+        defer t.close_quiet()
+        let dir = t.path()
+        write_file("$dir/real.md", "one")
+        let _ = tool(["/bin/chmod", "640", "$dir/real.md"])
+        let _ = tool(["/usr/bin/xattr", "-w", "com.apple.metadata:_kMDItemUserTags", "red", "$dir/real.md"])
+        check(tool(["/usr/bin/xattr", "-p", "com.apple.metadata:_kMDItemUserTags", "$dir/real.md"]), "red\n")
+        let _ = tool(["/usr/bin/touch", "-t", "202001020304", "$dir/real.md"])
+        let born = tool(["/usr/bin/stat", "-f", "%FB", "$dir/real.md"])
+        let _ = tool(["/bin/ln", "-s", "real.md", "$dir/link.md"])
+        let a = app_in(dir)
+        a.open_note("$dir/link.md", false)
+        append(mut a, 0, " two")
+        assert a.save(0)
+        assert read_file("$dir/real.md") == "one two"
+        assert std.sys.Fs.read_link("$dir/link.md")? == "real.md"
+        assert (std.sys.Fs.stat("$dir/real.md")?).mode & 511 == 416
+        check(tool(["/usr/bin/xattr", "-p", "com.apple.metadata:_kMDItemUserTags", "$dir/real.md"]), "red\n")
+        assert born.len() > 5
+        check(tool(["/usr/bin/stat", "-f", "%FB", "$dir/real.md"]), born)
+        // The same file by its other name is the same tab.
+        a.open_note("$dir/real.md", true)
+        assert a.notes.len() == 1
+        assert names_in(dir) == "link.md real.md support"
+    }
+}
+
+test "text is never lost when a file cannot be saved" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.with_prefix("writer_fail")?
+        defer t.close_quiet()
+        let dir = t.path()
+        std.sys.Fs.make_dir_all("$dir/sub")?
+        write_file("$dir/ro.md", "one")
+        write_file("$dir/other.md", "other")
+        let _ = tool(["/bin/chmod", "444", "$dir/ro.md"])
+        let a = app_in(dir)
+        a.open_note("$dir/ro.md", false)
+        append(mut a, 0, " two")
+        assert !a.save(0)
+        assert read_file("$dir/ro.md") == "one"
+        // Another note opens beside it, and the tab does not close.
+        a.open_note("$dir/other.md", false)
+        assert a.notes.len() == 2
+        a.close_tab(0)
+        assert a.notes.len() == 2 && a.cur == 0 && text_of(a, 0) == "one two"
+        // Quitting keeps a copy, and the next start opens it.
+        assert a.finish()
+        assert read_file("$dir/support/Drafts/ro.md") == "one two"
+        assert read_file("$dir/support/settings").contains("$dir/support/Drafts/ro.md")
+        // Undone back to the file's text, it can close.
+        let _ = a.notes[0].ed.doc.edit(pos(0, 3), pos(0, 7), "")
+        a.close_tab(0)
+        assert a.notes.len() == 1
+        // Its folder went away.
+        write_file("$dir/sub/n.md", "n")
+        a.open_note("$dir/sub/n.md", true)
+        std.sys.Fs.remove_tree("$dir/sub")?
+        append(mut a, 1, "!")
+        assert !a.save(1)
+        assert a.finish()
+        assert read_file("$dir/support/Drafts/n.md") == "n!"
+        // A file that cannot be read is not opened as an empty one.
+        write_file("$dir/secret.md", "secret")
+        let _ = tool(["/bin/chmod", "0", "$dir/secret.md"])
+        let n = a.notes.len()
+        a.open_note("$dir/secret.md", true)
+        assert a.notes.len() == n
+        let _ = tool(["/bin/chmod", "644", "$dir/secret.md"])
+        assert read_file("$dir/secret.md") == "secret"
+    }
+}
+
+test "a file changed, moved or deleted elsewhere" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.with_prefix("writer_disk")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        let p: str = "$dir/a.md"
+        write_file(p, "one\ntwo\nthree")
+        let a = app_in(dir)
+        a.open_note(p, false)
+        a.notes[0].ed.doc.sels = [Sel.at(pos(2, 3))]
+        // Unedited: the new text comes in, the caret stays with its words, undo brings the old text back.
+        write_file(p, "zero\r\none\ntwo\nthree")
+        a.check_disk()
+        assert text_of(a, 0) == "zero\r\none\ntwo\nthree"
+        assert a.notes[0].ed.head() == pos(3, 3)
+        assert a.save(0) && !a.notes[0].conflict
+        a.notes[0].ed.doc.undo()
+        check(joined(a.notes[0].ed.doc), "one\ntwo\nthree")
+        a.notes[0].ed.doc.redo()
+        // Edited on both sides: neither is overwritten.
+        append(mut a, 0, "mine")
+        write_file(p, "theirs")
+        assert !a.save(0)
+        assert a.notes[0].conflict && read_file(p) == "theirs"
+        assert a.finish()
+        check(read_file("$dir/support/Drafts/a.md"), "zero\r\none\ntwo\nthreemine")
+        a.reload(0)
+        assert text_of(a, 0) == "theirs" && !a.notes[0].conflict
+        // Renamed elsewhere: the note follows.
+        std.sys.Fs.rename(p, "$dir/b.md")?
+        append(mut a, 0, "!")
+        assert a.save(0)
+        assert a.notes[0].path == "$dir/b.md" && read_file("$dir/b.md") == "theirs!"
+        assert !(std.sys.Fs.exists(p) ?? true)
+        // Deleted elsewhere: the next edit makes it again.
+        std.sys.Fs.remove("$dir/b.md")?
+        append(mut a, 0, "?")
+        assert a.save(0)
+        assert read_file("$dir/b.md") == "theirs!?"
+        // Deleted, and something else took the name.
+        std.sys.Fs.remove("$dir/b.md")?
+        write_file("$dir/b.md", "new")
+        append(mut a, 0, "x")
+        assert !a.save(0) && read_file("$dir/b.md") == "new"
+    }
+}
+
+test "untitled notes" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native } {
+        let t = std.r#test.TempDir.with_prefix("writer_untitled")?
+        defer t.close_quiet()
+        let dir = t.path()
+        write_file("$dir/Untitled.md", "taken")
+        let a = app_in(dir)
+        a.tree.root = dir.clone()
+        assert a.save(0) && a.notes[0].path.is_empty()
+        append(mut a, 0, "x")
+        assert a.finish()
+        assert read_file("$dir/Untitled.md") == "taken" && read_file("$dir/Untitled 2.md") == "x"
+        // Without a folder it is a draft, and Save moves it out.
+        a.tree.root = ""
+        a.blank()
+        append(mut a, 1, "draft")
+        assert a.save(1)
+        assert read_file("$dir/support/Drafts/Untitled.md") == "draft"
+        a.save_as(1, "$dir/kept.md")
+        assert read_file("$dir/kept.md") == "draft" && names_in("$dir/support/Drafts") == ""
+        // A leftover from a crash between write and rename does no harm.
+        write_file("$dir/kept.md", "after")
+        assert !names_in(dir).contains(".tmp")
+    }
+}
+
+test "find keeps to its own note" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost } {
+        let t = std.r#test.TempDir.with_prefix("writer_find")?
+        defer t.close_quiet()
+        let a = app_in(t.path())
+        append(mut a, 0, "a long line with cat, cat and\nmore cat")
+        a.find.q.set("cat")
+        a.refind()
+        a.blank()
+        append(mut a, 1, "cat")
+        a.find.with.set("dog")
+        a.replace(true)
+        assert text_of(a, 1) == "dog"
+        a.cur = 0
+        a.replace(true)
+        assert text_of(a, 0) == "a long line with dog, dog and\nmore dog"
+    }
+}
+
+/// Two open notes, thousands of random messages. What is on disk after each save is what the note shows.
+test "random messages" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        // Not here: what opens panels, or touches the clipboard, the Finder or the Trash.
+        let tags = [
+            "bold", "italic", "strike", "code", "link", "bullet", "number", "task", "quote", "h1", "h3", "h0", "undo", "redo", "all", "new", "commands", "outline",
+            "save", "close", "sidebar", "focus", "typewriter", "speech", "check", "settings", "zoomin", "zoomout", "zoom0", "count", "find", "next", "prev", "replace",
+            "replaceall", "back", "fwd", "escape", "reload", "keep"
+        ]
+        let keys = [ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Home, ui.KeyIn.End, ui.KeyIn.PageUp, ui.KeyIn.PageDown, ui.KeyIn.Enter, ui.KeyIn.Backspace, ui.KeyIn.Delete, ui.KeyIn.Tab]
+        let texts = ["a", " ", "word", "é", "日本", "👩‍👩‍👧", "*", "`", "(", ")", "[", "- ", "1. ", "|", "\"", "–"]
+        for seed in 0..12 {
+            let t = std.r#test.TempDir.with_prefix("writer_app")?
+            defer t.close_quiet()
+            let dir = t.path()
+            write_file("$dir/a.md", "# A\n\n- one\n  - two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```js\nlet a = 1\n```\n\nSome **bold** text and a [link](b.md).\n")
+            write_file("$dir/b.md", "one\r\ntwo\r\n")
+            let a = app_in(dir)
+            a.cfg.sidebar = seed % 2 == 0
+            a.host = 987654
+            a.ready = true
+            a.set_root(dir)
+            a.open_note("$dir/a.md", false)
+            a.open_note("$dir/b.md", true)
+            let r = Rng { x: seed * 104729 + 7 }
+            let cmds = ui.Cmds.new<Msg>()
+            for step in 0..1500 {
+                let op = r.next(30)
+                let sh = r.next(4) == 0
+                let m: Msg = if op < 8 { .Text(texts[r.next(texts.len())].clone()) }
+                    else if op < 16 { .Key { key: keys[r.next(keys.len())], mods: ui.Mods { shift: sh, opt: r.next(4) == 0, cmd: r.next(8) == 0 } } }
+                    else if op == 16 { .Key { key: .Char { ch: ["a", "e", "k", "t", "o", "d", "h", "n", "p", "f", "b"][r.next(11)].byte(0).to_u32() }, mods: ui.Mods { ctrl: true } } }
+                    else if op == 17 { .Key { key: .Char { ch: ["d", "l", "]", "[", "1", "2", "9"][r.next(7)].byte(0).to_u32() }, mods: ui.Mods { cmd: true, shift: sh } } }
+                    else if op < 21 { .Run(tags[r.next(tags.len())].clone()) }
+                    else if op < 23 { .Down { x: r.next(900).to_f32(), y: r.next(700).to_f32(), clicks: (1 + r.next(3)).to_u32(), mods: ui.Mods { opt: r.next(5) == 0, shift: sh } } }
+                    else if op == 23 { .Drag { x: r.next(900).to_f32(), y: r.next(700).to_f32() } }
+                    else if op == 24 { .Up }
+                    else if op == 25 { .Wheel(r.next(900).to_f32() - 450.0) }
+                    else if op == 26 { .Row(r.next(6)) }
+                    else if op == 27 { .Tab(r.next(4)) }
+                    else if op == 28 { .Autosave(a.notes[a.cur].ed.doc.rev) }
+                    else { .Compose(if sh { "か" } else { "" }) }
+                if r.next(150) == 0 { write_file("$dir/b.md", "changed elsewhere $step\r\n") }
+                if r.next(200) == 0 { a.check_disk() }
+                a.find.q.set("o")
+                a.find.with.set("oo")
+                a.update(move m, mut cmds)
+                assert a.cur < a.notes.len()
+                sound(a.notes[a.cur].ed, "app", step)
+                let i = r.next(a.notes.len())
+                if a.is_dirty(i) && a.save(i) && !a.notes[i].path.is_empty() { check(read_file(a.notes[i].path), text_of(a, i)) }
+                if a.notes[a.cur].ed.doc.lines.len() > 200 { a.notes[a.cur].ed.select_all() }
+            }
+            assert a.finish()
+        }
+    }
+}

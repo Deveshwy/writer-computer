@@ -1,0 +1,861 @@
+/// The text buffer: one `str` per line, edits as splices, undo as inverse splices.
+namespace writer
+
+/// A caret position: a line and a byte offset in it.
+@derive(Copy, Eq, Ord, Show)
+pub struct Pos {
+    pub line: u64 = 0
+    pub col: u64 = 0
+}
+
+pub fn pos(line: u64, col: u64) -> Pos { Pos { line, col } }
+
+pub fn min_pos(a: Pos, b: Pos) -> Pos { if a <= b { a } else { b } }
+pub fn max_pos(a: Pos, b: Pos) -> Pos { if a <= b { b } else { a } }
+
+/// A selection from `anchor` to `head`; the caret is at `head`.
+@derive(Copy, Eq, Show)
+pub struct Sel {
+    pub anchor: Pos = Pos {}
+    pub head: Pos = Pos {}
+    /// Horizontal target of vertical motion in points, or negative when unset.
+    pub goal: f32 = -1.0
+}
+
+pub fn Sel.at(p: Pos) -> Sel { Sel { anchor: p, head: p } }
+pub fn Sel.lo(s: Sel) -> Pos { min_pos(s.anchor, s.head) }
+pub fn Sel.hi(s: Sel) -> Pos { max_pos(s.anchor, s.head) }
+pub fn Sel.is_caret(s: Sel) -> bool { s.anchor == s.head }
+
+/// One source line with its cached block state, height and layout.
+pub struct Line {
+    pub text: str = ""
+    /// Block state the line starts in (see `next_state`).
+    pub state: u32 = 0
+    /// Ends unlike the rest of the file: LF among CRLF lines or the reverse.
+    pub odd: bool = false
+    pub h: f32 = 0.0
+    /// Words and characters in `text`.
+    pub words: u32 = 0
+    pub chars: u32 = 0
+    pub lay: Option<Box<Lay>> = .None
+}
+
+priv fn line_of(move text: str) -> Line {
+    let (w, c) = count_text(text)
+    Line { text: move text, words: w.to_u32(), chars: c.to_u32() }
+}
+
+/// One applied splice: putting `text` back in place of `at..end` reverses it. Reversing leaves the
+/// other text here, so only one of the two is ever kept.
+pub struct Edit {
+    pub at: Pos
+    pub end: Pos
+    pub text: str
+}
+
+/// One change as line counts: `old` lines from `line` became `new` lines.
+@derive(Copy)
+pub struct Moved { pub rev: u64, pub line: u64, pub old: u64, pub new: u64 }
+
+/// Lines before `lo` and the last `tail` lines are as they were; the rest may differ.
+@derive(Copy, Eq, Show)
+pub struct Kept { pub lo: u64, pub tail: u64 }
+
+/// Splices that undo together, with the selections around them.
+pub struct Step {
+    pub edits: Vec<Edit> = []
+    pub before: Vec<Sel> = []
+    pub after: Vec<Sel> = []
+    /// 0 never merges; equal non-zero kinds merge while typing continues.
+    pub kind: u8 = 0
+    pub at_ns: u64 = 0
+}
+
+pub struct Doc {
+    pub lines: Vec<Line> = []
+    pub sels: Vec<Sel> = []
+    /// The selections from before the mouse went down, while it is down. What is shown goes by them,
+    /// so nothing moves under the pointer.
+    pub held: Vec<Sel> = []
+    /// `sels` were in order when last checked.
+    pub apart: bool = false
+    pub undos: Vec<Step> = []
+    pub redos: Vec<Step> = []
+    pub crlf: bool = false
+    /// The file starts with a byte order mark, kept out of the text.
+    pub bom: bool = false
+    /// Bumped on every text change.
+    pub rev: u64 = 0
+    /// `rev` after the last undo or redo. A later edit drops what could be redone.
+    pub redo_rev: u64 = 0
+    pub saved_rev: u64 = 0
+    /// Running totals, so the footer never rescans the text.
+    pub words: u64 = 0
+    pub chars: u64 = 0
+    pub paras: u64 = 0
+    /// The latest changes, oldest first, so caches can keep what an edit did not touch.
+    pub log: Vec<Moved> = []
+    /// Summed heights of `SPAN` lines each; negative where a height changed since.
+    pub spans: Vec<f32> = []
+    pub span_epoch: u32 = 0
+    /// Tells documents apart that share a `rev`.
+    pub born: u64 = 0
+}
+
+pub const SPAN: u64 = 256
+const LOG_MAX: u64 = 64
+
+/// Splits `text` into lines, dropping carriage returns.
+pub fn split_lines(text: str) -> Vec<str> { split_ends(text, "\r").0 }
+
+/// Stands before the newline of an `odd` line in undo steps. No file is read as holding it.
+priv const ODD: str = "\u{10FF7F}"
+
+/// The lines of `text`, and for each whether `mark` stood before its newline.
+priv fn split_ends(text: str, mark: str) -> (Vec<str>, Vec<bool>) {
+    let raw: [u8] = text
+    let n = text.len()
+    let count = std.bytes.count_byte(raw, '\n') + 1
+    let out: Vec<str> = std.Vec.with_capacity(count)
+    let ends: Vec<bool> = std.Vec.with_capacity(count)
+    let from: u64 = 0
+    loop {
+        let i = std.bytes.find_byte(raw, from, n, '\n')
+        let line: view str = text[from..i]
+        let cr = i < n && line.ends_with(mark)
+        let piece: view str = text[from..if cr { i - mark.len() } else { i }]
+        out.push(piece.to_owned())
+        ends.push(cr)
+        if i == n { break }
+        from = i + 1
+    }
+    (move out, move ends)
+}
+
+pub fn Doc.from_text(text: str) -> Doc {
+    let bom = text.starts_with("\u{FEFF}")
+    let body: view str = text[if bom { 3u64 } else { 0u64 }..]
+    let (lines, ends) = split_ends(body, "\r")
+    let crs: u64 = 0
+    for cr in ends { if cr { crs += 1 } }
+    let crlf = crs * 2 > ends.len() - 1
+    let d = Doc { crlf, bom }
+    d.lines.reserve(lines.len())
+    let i: u64 = 0
+    for s in move lines {
+        let l = line_of(move s)
+        l.odd = i + 1 < ends.len() && ends[i] != crlf
+        d.words += l.words.to_u64()
+        d.chars += l.chars.to_u64()
+        d.lines.push(move l)
+        i += 1
+    }
+    d.sels.push(Sel {})
+    let n = d.lines.len()
+    d.paras = d.starts(0, n)
+    let _ = rescan(mut d, 0, n)
+    d
+}
+
+/// Whether line `i` has more than spaces on it.
+priv fn Doc.filled(d: Doc, i: u64) -> bool {
+    let l: view Line = d.lines[i]
+    if l.words > 0 { return true }
+    for k in 0..l.text.len() { if l.text.byte(k) != ' ' && l.text.byte(k) != '\t' { return true } }
+    false
+}
+
+/// Paragraphs that start on the lines from `a` up to `b`.
+pub fn Doc.starts(d: Doc, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    if a >= b { return 0 }
+    let was = a > 0 && d.filled(a - 1)
+    for i in a..std.num.min(b, d.lines.len()) {
+        let is = d.filled(i)
+        if is && !was { n += 1 }
+        was = is
+    }
+    n
+}
+
+pub fn Doc.to_text(d: Doc) -> str {
+    let size = d.lines.len() * 2 + 3
+    for l in d.lines { size += l.text.len() }
+    let out: str = ""
+    std.text.reserve(mut out, size)
+    if d.bom { out.push("\u{FEFF}") }
+    for i in 0..d.lines.len() {
+        if i > 0 { out.push(if d.crlf != d.lines[i - 1].odd { "\r\n" } else { "\n" }) }
+        out.push(d.lines[i].text)
+    }
+    out
+}
+
+// Bytes that are not UTF-8 are held as U+10FF80..U+10FFFF, so saving writes them back unchanged.
+
+/// A file's bytes as text.
+pub fn decode_file(raw: [u8]) -> str {
+    let n = raw.len()
+    // Nearly every file is plain UTF-8 without the stand-ins, which all start with F4.
+    if std.bytes.find_byte(raw, 0, n, 0xF4) == n && (try std.text.from_utf8(raw.to_vec())).ok() is .Some(t) { return t }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let k = utf8_len(raw, i)
+        if k == 0 {
+            let c = raw[i]
+            out.push(0xF4)
+            out.push(0x8F)
+            out.push(if c < 0xC0 { 0xBE } else { 0xBF })
+            out.push(0x80 | (c & 0x3F))
+            i += 1
+        } else {
+            for j in i..(i + k) { out.push(raw[j]) }
+            i += k
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// The bytes to write for `text`.
+pub fn encode_file(text: str) -> Vec<u8> {
+    let n = text.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == 0xF4 && text.byte(i + 1) == 0x8F && text.byte(i + 2) >= 0xBE {
+            out.push((if text.byte(i + 2) == 0xBE { 0x80 } else { 0xC0 }) | (text.byte(i + 3) & 0x3F))
+            i += 4
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Length of the well-formed character at `i`, or 0.
+priv fn utf8_len(raw: [u8], i: u64) -> u64 {
+    let c = raw[i]
+    if c < 0x80 { return 1 }
+    let k: u64 = if c >= 0xC2 && c < 0xE0 { 2 } else if c >= 0xE0 && c < 0xF0 { 3 } else if c >= 0xF0 && c < 0xF5 { 4 } else { return 0 }
+    if i + k > raw.len() { return 0 }
+    for j in (i + 1)..(i + k) { if (raw[j] & 0xC0) != 0x80 { return 0 } }
+    let d = raw[i + 1]
+    // The stand-ins themselves are kept byte by byte too.
+    if c == 0xF4 && d == 0x8F && (raw[i + 2] >= 0xBE || (raw[i + 2] == 0xBD && raw[i + 3] == 0xBF)) { return 0 }
+    if (c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F) { return 0 }
+    k
+}
+
+/// Changes the text to that of `f`, leaving equal lines at both ends alone. One undo step.
+pub fn Doc.become(mut d: Doc, move f: Doc) {
+    if f.crlf != d.crlf {
+        // Undo steps name line endings relative to the file's, so they end here.
+        f.rev = d.rev + 1
+        f.redo_rev = f.rev
+        f.born = d.born
+        f.sels = [Sel.at(f.clamp(d.sels[0].head))]
+        d = move f
+        return
+    }
+    let n = d.lines.len()
+    let m = f.lines.len()
+    let a: u64 = 0
+    while a < n && a < m && d.lines[a].text == f.lines[a].text { a += 1 }
+    let tail: u64 = 0
+    while tail < n - a && tail < m - a && d.lines[n - 1 - tail].text == f.lines[m - 1 - tail].text { tail += 1 }
+    let was = d.sels.clone()
+    d.begin(0, 0)
+    if a < n || a < m {
+        // Whole lines, taking a neighbour along when one side has none to change.
+        if (a == n - tail || a == m - tail) && a > 0 { a -= 1 } else if a == n - tail || a == m - tail { tail -= 1 }
+        let last = n - tail - 1
+        let ins = f.cut_text(pos(a, 0), pos(m - tail - 1, f.lines[m - tail - 1].text.len()))
+        let to = d.lines[last].text.len()
+        let _ = d.edit(pos(a, 0), pos(last, to), ins)
+        // Carets below the change move with their lines; those in it keep their place on the page.
+        let kept: Vec<Sel> = []
+        for s in was {
+            let x = if s.anchor.line > last { pos(s.anchor.line + m - n, s.anchor.col) } else { s.anchor }
+            let y = if s.head.line > last { pos(s.head.line + m - n, s.head.col) } else { s.head }
+            kept.push(Sel { anchor: d.clamp(x), head: d.clamp(y) })
+        }
+        d.sels = move kept
+        merge_sels(mut d)
+    }
+    d.commit()
+    d.bom = f.bom
+    for i in 0..m { d.lines[i].odd = f.lines[i].odd }
+}
+
+// ---- Characters
+
+@derive(Copy, Eq)
+pub enum Class { Space, Mark, Word, Han, Hira, Kata, Joined }
+
+/// Bytes in the character that starts with `c`.
+pub fn char_len(c: u8) -> u64 { if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 } }
+
+/// What the character at `i` is, for word motion and counting. `Joined` belongs to what precedes it.
+pub fn class_at(t: str, i: u64) -> Class {
+    let a = t.byte(i)
+    if a < 0x80 { return if a <= ' ' { .Space } else if is_word_byte(a) { .Word } else { .Mark } }
+    let b = t.byte(i + 1)
+    if a < 0xE0 {
+        if a == 0xC2 { return if b == 0xA0 { .Space } else if b == 0xAA || b == 0xB5 || b == 0xBA { .Word } else { .Mark } }
+        if a == 0xC3 && (b == 0x97 || b == 0xB7) { return .Mark }
+        return if a == 0xCC || (a == 0xCD && b < 0xB0) { .Joined } else { .Word }
+    }
+    let c = t.byte(i + 2)
+    if a < 0xF0 {
+        if a == 0xE2 {
+            if b == 0x80 { return if c < 0x8B || c == 0xAF { .Space } else if c < 0x90 { .Joined } else { .Mark } }
+            if b == 0x81 { return if c == 0x9F { .Space } else if c < 0xB0 { .Mark } else { .Word } }
+            if b == 0x82 { return if c < 0xA0 { .Word } else { .Mark } }
+            if b == 0x83 { return if c < 0x90 { .Mark } else { .Joined } }
+            return if b < 0x86 || b >= 0xB0 { .Word } else { .Mark }
+        }
+        if a == 0xE3 {
+            if b == 0x80 { return if c == 0x80 { .Space } else if c == 0x85 || c == 0x87 { .Han } else { .Mark } }
+            if b == 0x81 || (b == 0x82 && c < 0xA0) { return .Hira }
+            return if b < 0x84 { .Kata } else { .Han }
+        }
+        if a < 0xEA { return .Han }
+        if a == 0xEF {
+            if b >= 0xA4 && b < 0xAC { return .Han }
+            if b == 0xB8 && c < 0x90 { return .Joined }
+            if b == 0xBC { return if (c >= 0x90 && c < 0x9A) || (c >= 0xA1 && c < 0xBB) { .Word } else { .Mark } }
+            if b == 0xBD { return if c >= 0x81 && c < 0x9B { .Word } else if c >= 0xA6 { .Kata } else { .Mark } }
+            if b >= 0xBB && (b == 0xBF || c == 0xBF) { return .Mark }
+        }
+        return .Word
+    }
+    if a == 0xF0 && b == 0x9F { return .Mark }
+    if a == 0xF0 && b >= 0xA0 && b < 0xB2 { return .Han }
+    if a == 0xF4 { return .Mark }
+    .Word
+}
+
+/// Start of the character before `i`.
+pub fn char_before(t: str, i: u64) -> u64 {
+    let j = i - 1
+    while j > 0 && (t.byte(j) & 0xC0) == 0x80 { j -= 1 }
+    j
+}
+
+/// Words and characters in one line. A word is a run of non-space characters holding a letter or
+/// digit; each Chinese or Japanese character is one, as those are written without spaces.
+@overflow(wrap)
+pub fn count_text(s: str) -> (u64, u64) {
+    let words: u64 = 0
+    let chars: u64 = 0
+    let inside: u64 = 0
+    let raw: [u8] = s
+    let i: u64 = 0
+    // Every byte of a file passes here as it opens, so whole blocks go at once.
+    while i + 32 <= raw.len {
+        let v = std.simd.u8x32.load(raw, i)
+        let letter = ((v | std.simd.u8x32.splat(32)) - std.simd.u8x32.splat('a')) < std.simd.u8x32.splat(26)
+        let digit = (v - std.simd.u8x32.splat('0')) < std.simd.u8x32.splat(10)
+        let more = (v & std.simd.u8x32.splat(0xC0)) == std.simd.u8x32.splat(0x80)
+        if (v >= std.simd.u8x32.splat(0x80)).bitmask() != 0 { return count_wide(s) }
+        let word = (letter | digit | (v == std.simd.u8x32.splat('_')) | (v >= std.simd.u8x32.splat(0x80))).bitmask().to_u64()
+        let space = ((v == std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat('\t'))).bitmask().to_u64()
+        // A carry from each gap runs over punctuation and stops at the first byte of a word.
+        let first = ((space << 1) | (inside ^ 1)) + (~(word | space) & 0xFFFF_FFFF)
+        words += (first & word).popcount()
+        inside = ((first >> 32) & 1) ^ 1
+        chars += 32 - more.bitmask().popcount().to_u64()
+        i += 32
+    }
+    for j in i..raw.len {
+        if raw[j] >= 0x80 { return count_wide(s) }
+        let k = KINDS[raw[j].to_u64()].to_u64()
+        let word = k & 1
+        words += word & (inside ^ 1)
+        inside = (inside | word) & (k >> 1) & 1
+        chars += k >> 2
+    }
+    (words, chars)
+}
+
+/// `count_text` for a line with more than ASCII.
+pub fn count_wide(s: str) -> (u64, u64) {
+    let words: u64 = 0
+    let chars: u64 = 0
+    let in_word = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '\n' { chars += 1 }
+        match class_at(s, i) {
+            .Space => { in_word = false }
+            .Word => {
+                if !in_word { words += 1 }
+                in_word = true
+            }
+            .Han | .Hira | .Kata => {
+                words += 1
+                in_word = false
+            }
+            _ => {}
+        }
+        i += char_len(s.byte(i))
+    }
+    (words, chars)
+}
+
+/// For each byte: 1 in a word, 2 not a space, 4 the first byte of a character.
+const KINDS: [u8; 256] = kinds()
+
+priv fn kinds() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        let c = i.to_u8()
+        t[i] = (if is_word_byte(c) { 1 } else { 0 }) | (if c == ' ' || c == '\t' { 0 } else { 2 }) | (if (c & 0xC0) != 0x80 { 4 } else { 0 })
+    }
+    t
+}
+
+/// ASCII letters, digits, `_`, and every byte of a non-ASCII character.
+pub fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
+}
+
+pub fn Doc.end(d: Doc) -> Pos {
+    let l = d.lines.len() - 1
+    pos(l, d.lines[l].text.len())
+}
+
+/// Moves `p` onto an existing line and a character boundary.
+pub fn Doc.clamp(d: Doc, p: Pos) -> Pos {
+    if p.line >= d.lines.len() { return d.end() }
+    let t: view str = d.lines[p.line].text
+    pos(p.line, t.floor_char_boundary(std.num.min(p.col, t.len())))
+}
+
+/// The text between two positions.
+pub fn Doc.text_in(d: Doc, a: Pos, b: Pos) -> str {
+    if a.line == b.line {
+        let s: view str = d.lines[a.line].text[a.col..b.col]
+        return s.to_owned()
+    }
+    let size = d.lines[a.line].text.len() + b.col + 1
+    for i in (a.line + 1)..b.line { size += d.lines[i].text.len() + 1 }
+    let out: str = ""
+    std.text.reserve(mut out, size)
+    let first: view str = d.lines[a.line].text[a.col..]
+    out.push(first)
+    for i in (a.line + 1)..b.line {
+        out.push("\n")
+        out.push(d.lines[i].text)
+    }
+    out.push("\n")
+    let last: view str = d.lines[b.line].text[..b.col]
+    out.push(last)
+    out
+}
+
+/// Words and characters between two positions, line breaks included in the characters.
+pub fn Doc.count_in(d: Doc, a: Pos, b: Pos) -> (u64, u64) {
+    if a.line == b.line { return count_text(d.lines[a.line].text[a.col..b.col]) }
+    let (words, chars) = count_text(d.lines[a.line].text[a.col..])
+    for i in (a.line + 1)..b.line {
+        words += d.lines[i].words.to_u64()
+        chars += d.lines[i].chars.to_u64()
+    }
+    let (w, c) = count_text(d.lines[b.line].text[..b.col])
+    (words + w, chars + c + b.line - a.line)
+}
+
+/// What is left of the lines as they were at `rev`, or none when that is too long ago.
+pub fn Doc.since(d: Doc, rev: u64) -> Option<Kept> {
+    let n = d.lines.len()
+    let k = Kept { lo: n, tail: n }
+    if rev == d.rev { return .Some(k) }
+    if rev > d.rev || d.log.is_empty() || d.log[0].rev > rev + 1 { return .None }
+    let i = d.log.len()
+    while i > 0 && d.log[i - 1].rev > rev {
+        i -= 1
+        let m = d.log[i]
+        k.lo = std.num.min(k.lo, m.line)
+        k.tail = std.num.min(k.tail, n - (m.line + m.new))
+        n = n + m.old - m.new
+    }
+    .Some(k)
+}
+
+/// Notes one change and forgets the height sums it upsets.
+priv fn Doc.moved(mut d: Doc, line: u64, old: u64, new: u64) {
+    if d.log.len() >= LOG_MAX {
+        let keep: Vec<Moved> = std.Vec.with_capacity(LOG_MAX)
+        for i in (LOG_MAX / 2)..d.log.len() { keep.push(d.log[i]) }
+        d.log = move keep
+    }
+    d.log.push(Moved { rev: d.rev, line, old, new })
+    if old != new {
+        d.spans.truncate(line / SPAN)
+        return
+    }
+    let k = line / SPAN
+    while k < d.spans.len() && k * SPAN < line + new {
+        d.spans[k] = -1.0
+        k += 1
+    }
+}
+
+
+/// Like `text_in`, with `ODD` where a line ends unlike the rest of the file.
+priv fn Doc.cut_text(d: Doc, a: Pos, b: Pos) -> str {
+    let any = false
+    for i in a.line..b.line { if d.lines[i].odd { any = true } }
+    if !any { return d.text_in(a, b) }
+    let out: str = ""
+    for i in a.line..=b.line {
+        let t: view str = d.lines[i].text
+        let from: u64 = if i == a.line { a.col } else { 0 }
+        let to = if i == b.line { b.col } else { t.len() }
+        out.push(t[from..to])
+        if i < b.line { out.push(if d.lines[i].odd { "$ODD\n" } else { "\n" }) }
+    }
+    out
+}
+
+/// Where `p` lands after `a..b` was replaced by text ending at `e`.
+pub fn shift_pos(p: Pos, a: Pos, b: Pos, e: Pos) -> Pos {
+    if p <= a { return p }
+    if p < b { return e }
+    if p.line == b.line { return pos(e.line, e.col + (p.col - b.col)) }
+    pos(p.line - b.line + e.line, p.col)
+}
+
+/// Replaces `a..b` by `ins` without touching undo or selections. Returns the end of the inserted
+/// text and what was removed.
+pub fn Doc.splice(mut d: Doc, a: Pos, b: Pos, ins: str) -> (Pos, str) {
+    let removed = d.cut_text(a, b)
+    d.rev += 1
+    d.paras -= d.starts(a.line, b.line + 2)
+    d.held.clear()
+    for i in a.line..=b.line {
+        d.words -= d.lines[i].words.to_u64()
+        d.chars -= d.lines[i].chars.to_u64()
+    }
+    let head: view str = d.lines[a.line].text[..a.col]
+    let tail: view str = d.lines[b.line].text[b.col..]
+    if a.line == b.line && !ins.contains("\n") {
+        let t: str = ""
+        std.text.reserve(mut t, head.len() + ins.len() + tail.len())
+        t.push(head)
+        t.push(ins)
+        t.push(tail)
+        let (w, c) = count_text(t)
+        d.words += w
+        d.chars += c
+        d.lines[a.line].words = w.to_u32()
+        d.lines[a.line].chars = c.to_u32()
+        d.lines[a.line].text = move t
+        d.lines[a.line].lay = .None
+        d.paras += d.starts(a.line, a.line + 2)
+        let (lo, hi) = rescan(mut d, a.line, a.line + 1)
+        d.moved(lo, hi - lo, hi - lo)
+        return (pos(a.line, a.col + ins.len()), move removed)
+    }
+    let (parts, ends) = split_ends(ins, ODD)
+    let n = parts.len()
+    let end = pos(a.line + n - 1, if n == 1 { a.col + ins.len() } else { parts[n - 1].len() })
+    let first: str = head.to_owned()
+    let last: str = tail.to_owned()
+    let fresh: Vec<Line> = std.Vec.with_capacity(n)
+    let i: u64 = 0
+    for part in move parts {
+        let t: str = ""
+        if i == 0 || i == n - 1 {
+            if i == 0 { t.push(first) }
+            t.push(part)
+            if i == n - 1 { t.push(last) }
+        } else { t = move part }
+        let l = line_of(move t)
+        d.words += l.words.to_u64()
+        d.chars += l.chars.to_u64()
+        l.odd = if i == n - 1 { d.lines[b.line].odd } else { ends[i] }
+        fresh.push(move l)
+        i += 1
+    }
+    let old = b.line + 1 - a.line
+    replace_lines(mut d.lines, a.line, b.line + 1, move fresh)
+    d.paras += d.starts(a.line, a.line + n + 1)
+    let (lo, hi) = rescan(mut d, a.line, a.line + n)
+    d.moved(lo, hi - lo + old - n, hi - lo)
+    (end, move removed)
+}
+
+/// Replaces `v[from..to]` by `fresh` in one pass over the tail.
+priv fn replace_lines(mut v: Vec<Line>, from: u64, to: u64, move fresh: Vec<Line>) {
+    let old = to - from
+    let n = fresh.len()
+    if n == old {
+        let i = from
+        for x in move fresh {
+            v[i] = move x
+            i += 1
+        }
+        return
+    }
+    let len = v.len()
+    if n < old {
+        let i = from
+        for x in move fresh {
+            v[i] = move x
+            i += 1
+        }
+        for j in to..len {
+            v.swap(i, j)
+            i += 1
+        }
+        v.truncate(i)
+        return
+    }
+    let grow = n - old
+    v.reserve(grow)
+    for _ in 0..grow { v.push(Line {}) }
+    let j = len
+    while j > to {
+        j -= 1
+        v.swap(j, j + grow)
+    }
+    let i = from
+    for x in move fresh {
+        v[i] = move x
+        i += 1
+    }
+}
+
+/// Recomputes block states from line `from` until they settle, at the earliest after line `to`.
+/// Returns the range of lines looked at that may differ.
+pub fn rescan(mut d: Doc, from: u64, to: u64) -> (u64, u64) {
+    let n = d.lines.len()
+    let i = from
+    let st = if i == 0 { 0 } else { next_state(d.lines[i - 1].state, d.lines[i - 1].text) }
+    // An edit further down can close the front matter or take its closing line away.
+    let front = opens_front(d)
+    if i <= 1 || front != (d.lines[0].state == FRONT_OPEN) {
+        i = 0
+        st = if front { FRONT_OPEN } else { 0 }
+    }
+    let lo = i
+    let hi = std.num.min(to, n)
+    while i < n {
+        st = enter_state(st, d.lines[i].text)
+        if d.lines[i].state != st {
+            d.lines[i].state = st
+            d.lines[i].lay = .None
+            hi = std.num.max(hi, i + 1)
+        } else if i > from + 1 && i >= to { break }
+        st = next_state(st, d.lines[i].text)
+        i += 1
+    }
+    (lo, hi)
+}
+
+/// Front matter counts only when the first line is `---` and a closing line exists.
+priv fn opens_front(d: Doc) -> bool {
+    if d.lines.is_empty() || d.lines[0].text.trim_end() != "---" { return false }
+    for i in 1..std.num.min(d.lines.len(), 200) {
+        let t = d.lines[i].text.trim_end()
+        if t == "---" || t == "..." { return true }
+    }
+    false
+}
+
+/// Applies one splice as part of the open step and moves every selection with it.
+pub fn Doc.edit(mut d: Doc, a: Pos, b: Pos, ins: str) -> Pos {
+    let e = d.put(a, b, ins)
+    for i in 0..d.sels.len() {
+        d.sels[i].anchor = shift_pos(d.sels[i].anchor, a, b, e)
+        d.sels[i].head = shift_pos(d.sels[i].head, a, b, e)
+        d.sels[i].goal = -1.0
+    }
+    e
+}
+
+/// Replaces every selection by `ins` and leaves a caret after each. The selections are in order
+/// and apart, so one running shift stands in for moving all of them at every edit.
+pub fn Doc.edit_sels(mut d: Doc, ins: str) {
+    for i in 1..d.sels.len() {
+        if d.sels[i].lo() < d.sels[i - 1].hi() || d.sels[i].lo() == d.sels[i - 1].lo() { merge_sels(mut d); break }
+    }
+    let was = Pos {}
+    let now = Pos {}
+    for i in 0..d.sels.len() {
+        let s = d.sels[i]
+        now = d.put(carry(s.lo(), was, now), carry(s.hi(), was, now), ins)
+        was = s.hi()
+        d.sels[i] = Sel.at(now)
+    }
+}
+
+/// Where `p`, at or after `was`, is once `was` has moved to `now`.
+priv fn carry(p: Pos, was: Pos, now: Pos) -> Pos {
+    if p.line == was.line { pos(now.line, now.col + (p.col - was.col)) } else { pos(p.line - was.line + now.line, p.col) }
+}
+
+/// `edit` without moving the selections.
+priv fn Doc.put(mut d: Doc, a: Pos, b: Pos, ins: str) -> Pos {
+    if a == b && ins.is_empty() { return a }
+    let (e, removed) = d.splice(a, b, ins)
+    if d.undos.is_empty() { d.undos.push(Step {}) }
+    let k = d.undos.len() - 1
+    let n = d.undos[k].edits.len()
+    if n > 0 {
+        // Typing on and erasing back extend the last edit instead of adding one per key.
+        let last = d.undos[k].edits[n - 1].end
+        if a == b && a == last && d.undos[k].edits[n - 1].text.is_empty() {
+            d.undos[k].edits[n - 1].end = e
+            return e
+        }
+        if a == e && b == last && d.undos[k].edits[n - 1].at == last {
+            removed.push(d.undos[k].edits[n - 1].text)
+            d.undos[k].edits[n - 1] = Edit { at: a, end: a, text: move removed }
+            return e
+        }
+    }
+    d.undos[k].edits.push(Edit { at: a, end: e, text: move removed })
+    e
+}
+
+/// Opens an undo step. Typing of one `kind` within a second joins the previous step.
+pub fn Doc.begin(mut d: Doc, kind: u8, now_ns: u64) {
+    // Added selections come in any order; edits walk them top to bottom.
+    merge_sels(mut d)
+    if kind != 0 && !d.undos.is_empty() {
+        let k = d.undos.len() - 1
+        if d.undos[k].kind == kind && now_ns >= d.undos[k].at_ns && now_ns - d.undos[k].at_ns < 1_000_000_000
+            && d.undos[k].after == d.sels {
+            d.undos[k].at_ns = now_ns
+            return
+        }
+    }
+    d.undos.push(Step { before: d.sels.clone(), kind, at_ns: now_ns })
+}
+
+/// Closes the open step, dropping it when nothing changed.
+pub fn Doc.commit(mut d: Doc) {
+    merge_sels(mut d)
+    if d.undos.is_empty() { return }
+    let k = d.undos.len() - 1
+    if d.undos[k].edits.is_empty() {
+        d.undos.truncate(k)
+        return
+    }
+    if d.rev != d.redo_rev { d.redos.clear() }
+    d.undos[k].after = d.sels.clone()
+}
+
+pub fn Doc.undo(mut d: Doc) -> bool {
+    let .Some(s) = d.undos.try_pop() else { return false }
+    let i = s.edits.len()
+    while i > 0 {
+        i -= 1
+        reverse(mut d, mut s.edits[i])
+    }
+    d.sels = s.before.clone()
+    d.redo_rev = d.rev
+    d.redos.push(move s)
+    true
+}
+
+pub fn Doc.redo(mut d: Doc) -> bool {
+    let .Some(s) = d.redos.try_pop() else { return false }
+    for i in 0..s.edits.len() {
+        reverse(mut d, mut s.edits[i])
+    }
+    d.sels = s.after.clone()
+    d.redo_rev = d.rev
+    s.kind = 0
+    d.undos.push(move s)
+    true
+}
+
+/// Swaps the edit's text with what is in the document.
+priv fn reverse(mut d: Doc, mut e: Edit) {
+    let (end, was) = d.splice(e.at, e.end, e.text)
+    e.end = end
+    e.text = move was
+}
+
+/// Whether each selection starts after the one before it ends.
+pub fn Doc.in_order(d: Doc) -> bool {
+    for i in 1..d.sels.len() { if d.sels[i].lo() < d.sels[i - 1].hi() { return false } }
+    true
+}
+
+/// The range of `sels` to look through for the ones that touch lines `from..=to`.
+pub fn Doc.sels_on(d: Doc, from: u64, to: u64) -> (u64, u64) {
+    let n = d.sels.len()
+    if n < 32 || !d.apart { return (0, n) }
+    // The last one moves with the mouse before the order is checked again.
+    let last = d.sels[n - 1]
+    if to >= last.lo().line && from <= last.hi().line { return (0, n) }
+    let a: u64 = 0
+    let b = n - 1
+    while a < b {
+        let m = (a + b) / 2
+        if d.sels[m].hi().line < from { a = m + 1 } else { b = m }
+    }
+    while b < n - 1 && d.sels[b].lo().line <= to { b += 1 }
+    (a, b)
+}
+
+/// Whether a caret or selection touches lines `from..=to`, as far as showing marks goes.
+pub fn Doc.touches(d: Doc, from: u64, to: u64) -> bool {
+    if !d.held.is_empty() {
+        for s in d.held { if s.hi().line >= from && s.lo().line <= to { return true } }
+        return false
+    }
+    let (a, b) = d.sels_on(from, to)
+    for i in a..b { if d.sels[i].hi().line >= from && d.sels[i].lo().line <= to { return true } }
+    false
+}
+
+/// The stretches of line `i` that carets and selections touch, in order.
+pub fn Doc.touched_on(d: Doc, i: u64, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let n = d.lines[i].text.len()
+    let held = !d.held.is_empty()
+    let (a, b): (u64, u64) = if held { (0, d.held.len()) } else { d.sels_on(i, i) }
+    let sorted = true
+    for k in a..b {
+        let s = if held { d.held[k] } else { d.sels[k] }
+        let lo = s.lo()
+        let hi = s.hi()
+        if hi.line < i || lo.line > i { continue }
+        let from = if lo.line < i { 0 } else { std.num.min(lo.col, n) }
+        // One past the end stands for going on below.
+        let to = if hi.line > i { n + 1 } else { std.num.min(hi.col, n) }
+        if out.len() > 0 && from < out[out.len() - 1].0 { sorted = false }
+        out.push((from, to))
+    }
+    if !sorted { out.sort_by { (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) } }
+}
+
+/// Sorts the selections and joins the ones that overlap.
+pub fn merge_sels(mut d: Doc) {
+    if d.sels.len() < 2 { return }
+    d.sels.sort_by { (a: Sel, b: Sel) -> Ordering => a.lo().cmp(b.lo()) }
+    let out: Vec<Sel> = [d.sels[0]]
+    for i in 1..d.sels.len() {
+        let s = d.sels[i]
+        let k = out.len() - 1
+        let p = out[k]
+        if s.lo() < p.hi() || s.lo() == p.lo() || (s.lo() == p.hi() && (s.is_caret() || p.is_caret())) {
+            let lo = min_pos(p.lo(), s.lo())
+            let hi = max_pos(p.hi(), s.hi())
+            out[k] = if p.head < p.anchor { Sel { anchor: hi, head: lo } } else { Sel { anchor: lo, head: hi } }
+        } else {
+            out.push(s)
+        }
+    }
+    d.sels = move out
+}

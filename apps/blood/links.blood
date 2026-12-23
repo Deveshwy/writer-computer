@@ -1,0 +1,265 @@
+/// What a click on a link does: where it leads and how the page gets there.
+namespace writer
+
+/// What the pointer is over, told to the app only when it changes.
+@derive(Copy, Eq, Show)
+pub struct Over {
+    /// 0 an arrow, 1 a hand, 2 a text cursor.
+    pub shape: u8 = 0
+    /// On the copy button of a code block.
+    pub hot: bool = false
+    /// The code block under the pointer.
+    pub area: Area = Area {}
+}
+
+/// A press that acts when it is released where it began.
+@derive(Eq)
+pub enum Tap { None, Copy, Check { line: u64 }, Link { to: Target } }
+
+/// Strips what heading addresses leave out and joins words with `-`, as GitHub does.
+pub fn slug(text: str) -> str {
+    let s = text.lower()
+    let kept: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let k = std.num.min(char_len(c), s.len() - i)
+        let marks = (c < 0x80 && c > ' ' && !is_word_byte(c) && c != '-') || c == 0x7F
+        let general = c == 0xE2 && k == 3 && ((s.byte(i + 1) == 0x80) || (s.byte(i + 1) == 0x81 && s.byte(i + 2) <= 0xAF) || s.byte(i + 1) == 0xB8 || s.byte(i + 1) == 0xB9)
+        if !marks && !general { for j in i..(i + k) { kept.push(s.byte(j)) } }
+        i += k
+    }
+    let out: str = ""
+    for w in std.text.from_utf8_lossy(kept).trim().split_whitespace() {
+        if !out.is_empty() { out.push("-") }
+        out.push(w)
+    }
+    out
+}
+
+/// The line of the heading `#anchor` names. The second heading of one name is `name-2`.
+pub fn heading_line(d: Doc, anchor: str) -> Option<u64> {
+    let want = unescape(anchor).lower()
+    let used: Vec<str> = []
+    for h in headings(d) {
+        // Closing marks are not part of the heading.
+        let t = h.text.trim_end_view()
+        let e = t.len()
+        while e > 0 && t.byte(e - 1) == '#' { e -= 1 }
+        if e > 0 && t.byte(e - 1) != ' ' { e = t.len() }
+        let base = slug(t[..e])
+        let name = base.clone()
+        let n: u64 = 1
+        loop {
+            let had = false
+            for u in used { if u == name { had = true } }
+            if !had { break }
+            n += 1
+            name = "$base-$n"
+        }
+        if name == want { return .Some(h.line) }
+        used.push(name)
+    }
+    .None
+}
+
+/// A path without `.`, `..` and doubled slashes.
+pub fn tidy_path(p: str) -> str {
+    let parts: Vec<str> = []
+    for s in p.split("/") {
+        if s.is_empty() || s == "." { continue }
+        if s == ".." { let _ = parts.try_pop() } else { parts.push(s.clone()) }
+    }
+    let out: str = ""
+    for s in parts {
+        out.push("/")
+        out.push(s)
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// Length of the scheme that `u` starts with, or 0: `https` in `https://x`.
+priv fn scheme_len(u: str) -> u64 {
+    let i: u64 = 0
+    while i < u.len() && ((u.byte(i) < 0x80 && is_word_byte(u.byte(i)) && u.byte(i) != '_') || u.byte(i) == '+' || u.byte(i) == '.' || u.byte(i) == '-') { i += 1 }
+    if i > 0 && i < u.len() && u.byte(i) == ':' && !(u.byte(0) >= '0' && u.byte(0) <= '9') { i } else { 0 }
+}
+
+/// Opens a link: web pages in the browser, notes in this window, other files in their app.
+fn App.follow(mut a: App, t: Target) needs { ui.desktop.Host, std.sys.Fs, Native, ui.WindowHost } {
+    match t {
+        .Url(u) => { a.follow_url(u) }
+        .Wiki(name) => { a.follow_wiki(name) }
+        .Ref(name) => {
+            // `[text][name]` leads where the note's `[name]: address` line says.
+            let to: Option<str> = .None
+            for l in a.notes[a.cur].ed.doc.lines { if l.state == 0 && to is .None { to = definition(l.text, name) } }
+            if to is .Some(u) { a.follow_url(u) }
+        }
+    }
+}
+
+priv fn App.follow_url(mut a: App, u: str) needs { ui.desktop.Host, std.sys.Fs, Native, ui.WindowHost } {
+    if u.is_empty() { return }
+    if scheme_len(u) > 0 {
+        let _ = try ui.desktop.Host.open_url(u)
+        return
+    }
+    let hash = std.bytes.find_byte(u, 0, u.len(), '#')
+    let anchor: view str = u[std.num.min(hash + 1, u.len())..]
+    if hash == 0 {
+        a.show_heading(anchor)
+        return
+    }
+    let path: view str = u[..std.num.min(hash, std.bytes.find_byte(u, 0, u.len(), '?'))]
+    let rel = unescape(path.to_owned())
+    let near = tidy_path(if rel.starts_with("/") { rel } else { "${a.notes[a.cur].ed.kit.dir}/$rel" })
+    // From the top of the workspace, as sites write their links.
+    let tries: Vec<str> = [near.clone()]
+    if rel.starts_with("/") && !a.tree.root.is_empty() { tries.push(tidy_path("${a.tree.root}/$rel")) }
+    for p in tries {
+        if is_note(p) && (std.sys.Fs.exists(p) ?? false) {
+            a.go_note(p, anchor)
+            return
+        }
+    }
+    if !base_name(near).contains(".") {
+        for p in tries {
+            for end in [".md", ".markdown", ".mdx", "/index.md", "/index.markdown", "/index.mdx", "/README.md"] {
+                let q: str = "$p$end"
+                if std.sys.Fs.exists(q) ?? false {
+                    a.go_note(q, anchor)
+                    return
+                }
+            }
+        }
+    }
+    if Native.open_path(near) == 0 { a.tell("“${base_name(near)}” was not found") }
+}
+
+/// The note `[[name]]` means: by path when it has one, else by its name wherever it is.
+fn App.wiki_path(mut a: App, name: str) -> Option<str> needs { std.sys.Fs } {
+    let stem = title_of("/${name.trim()}")
+    if stem.is_empty() { return .None }
+    let dir = a.notes[a.cur].ed.kit.dir.clone()
+    if a.tree.root.is_empty() {
+        for end in [".md", ".markdown", ".mdx"] {
+            let p = tidy_path("$dir/${name.trim()}$end")
+            if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+        }
+        return .None
+    }
+    a.tree.build_index()
+    let low = stem.lower()
+    let deep = name.contains("/")
+    let full = tidy_path(name.trim()).lower()
+    let best: Option<str> = .None
+    for rel in a.tree.index {
+        // Cheap test first: this runs over every note of the workspace.
+        if rel.len() < stem.len() { continue }
+        if title_of(rel).lower() != low { continue }
+        let p: str = "${a.tree.root}/$rel"
+        if deep {
+            let own = "/$rel".lower()
+            if own == full || own.starts_with("$full.") { return .Some(p) }
+            continue
+        }
+        // Of several, the one beside this note.
+        if best is .None || dir_name(p) == dir { best = .Some(p) }
+    }
+    best
+}
+
+priv fn App.follow_wiki(mut a: App, whole: str) needs { ui.desktop.Host, std.sys.Fs, Native, ui.WindowHost } {
+    let hash = std.bytes.find_byte(whole, 0, whole.len(), '#')
+    let anchor = slug(whole[std.num.min(hash + 1, whole.len())..])
+    if hash == 0 {
+        a.show_heading(anchor)
+        return
+    }
+    let name: view str = whole[..hash]
+    if a.wiki_path(name) is .Some(p) { a.go_note(p, anchor) } else { a.tell("“${name.trim()}” was not found") }
+}
+
+priv fn App.go_note(mut a: App, path: str, anchor: str) needs { std.sys.Fs, Native, ui.WindowHost } {
+    a.open_note(path, false)
+    if !anchor.is_empty() {
+        a.fit()
+        a.show_heading(anchor)
+    }
+}
+
+/// Scrolls to a heading and leaves the caret where it is.
+priv fn App.show_heading(mut a: App, anchor: str) needs { ui.WindowHost, Native } {
+    if heading_line(a.notes[a.cur].ed.doc, anchor) is .Some(l) { a.show_line(l) } else { a.tell("“#$anchor” was not found") }
+}
+
+fn App.show_line(mut a: App, line: u64) needs { ui.WindowHost, Native } {
+    let c = a.cur
+    a.notes[c].ed.top = line
+    a.notes[c].ed.off = 0.0 - EDGE_TOP - 24.0
+    a.fit()
+}
+
+/// Says something for a few seconds without asking for an answer.
+fn App.tell(mut a: App, what: str) {
+    a.said = what.clone()
+    a.said_at = a.now
+}
+
+/// The link drawn under a point of the editor, when a click there opens it. One whose marks show is
+/// text to edit, except a bare address, which has no marks.
+pub fn App.link_at(a: App, x: f32, y: f32) -> Option<Target> {
+    let (_, cx) = a.column()
+    let e: view Ed = a.notes[a.cur].ed
+    for s in e.shown {
+        let line: view Line = e.doc.lines[s.line]
+        if y < s.y || y >= s.y + line.h { continue }
+        let .Some(b) = line.lay else { return .None }
+        let l: view Lay = b.view()
+        for r in l.runs {
+            if (r.style & S_LINK) == 0 || (r.style & S_MARK) != 0 { continue }
+            if x < cx + r.x || x >= cx + r.x + r.w || y < s.y + r.top - 3.0 || y >= s.y + r.top + r.tall + 3.0 { continue }
+            let hit: Option<Pair> = .None
+            for p in l.pairs { if (p.style & S_LINK) != 0 && p.a <= r.a && p.b >= r.b { hit = .Some(p) } }
+            if hit is .Some(p) {
+                let q: Vec<(u64, u64)> = []
+                e.doc.touched_on(s.line, mut q)
+                if p.touched(q) { return .None }
+            }
+            return target_at(line.text, r.a.to_u64())
+        }
+        return .None
+    }
+    .None
+}
+
+/// Whether the box of a task is under a point, and on which line.
+pub fn App.box_at(a: App, x: f32, y: f32) -> Option<u64> {
+    let (_, cx) = a.column()
+    let e: view Ed = a.notes[a.cur].ed
+    for s in e.shown {
+        let line: view Line = e.doc.lines[s.line]
+        if y < s.y || y >= s.y + line.h { continue }
+        let .Some(b) = line.lay else { return .None }
+        let l: view Lay = b.view()
+        if l.block.kind != .Task || y >= s.y + l.rows[0].y + l.rows[0].h { return .None }
+        let at = x - cx - l.mark_x
+        return if at >= -4.0 && at < a.cfg.size * 1.4 { .Some(s.line) } else { .None }
+    }
+    .None
+}
+
+/// What is under a point of the editor.
+pub fn App.over_at(a: App, x: f32, y: f32) -> Over {
+    let (w, cx) = a.column()
+    let o = Over { shape: if x >= cx - 24.0 && x <= cx + w + 24.0 { 2 } else { 0 } }
+    if a.link_at(x, y) is .Some(_) { o.shape = 1 }
+    if a.box_at(x, y) is .Some(_) { o.shape = 0 }
+    if x >= cx && x <= cx + w { o.area = a.area_over(y) }
+    if a.on_copy(x, y) {
+        o.hot = true
+        o.shape = 0
+    }
+    o
+}

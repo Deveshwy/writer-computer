@@ -1,0 +1,234 @@
+/// The workspace folder: a lazily read tree for the sidebar and a flat index for Go to File.
+namespace writer
+
+pub struct Node {
+    pub name: str
+    pub path: str
+    pub depth: u64 = 0
+    pub dir: bool = false
+    pub open: bool = false
+    /// What the row reads, or empty while a file's title is not known yet.
+    pub label: str = ""
+    /// What a sort by time goes by.
+    pub at: i64 = 0
+}
+
+pub struct Tree {
+    pub root: str = ""
+    /// Visible rows, in order.
+    pub rows: Vec<Node> = []
+    pub scroll: f32 = 0.0
+    /// Paths relative to the root; filled on first use.
+    pub index: Vec<str> = []
+    pub indexed: bool = false
+    /// Name, name reversed, modified newest first, oldest first, created newest first, oldest first.
+    pub sort: u64 = 0
+    pub mixed: bool = false
+    /// Files go by the title in them.
+    pub titled: bool = false
+    /// Titles read so far, empty for files without one.
+    pub titles: std.Map<str, str> = std.Map.new()
+}
+
+/// Titles decide the order in folders of up to this many files; in larger ones, file names do.
+const TITLED_MAX: u64 = 400
+
+pub const INDEX_LIMIT: u64 = 50000
+
+pub fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    let s: view str = path[i..]
+    s.to_owned()
+}
+
+pub fn dir_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i <= 1 { return "/" }
+    let s: view str = path[..i - 1]
+    s.to_owned()
+}
+
+/// File name without a Markdown extension.
+pub fn title_of(path: str) -> str {
+    let b = base_name(path)
+    for e in [".md", ".markdown", ".mdx", ".txt"] {
+        if b.len() > e.len() && ends_fold(b, e) {
+            let s: view str = b[..b.len() - e.len()]
+            return s.to_owned()
+        }
+    }
+    b
+}
+
+pub fn is_note(name: str) -> bool {
+    for e in [".md", ".markdown", ".mdx", ".txt"] { if name.len() > e.len() && ends_fold(name, e) { return true } }
+    false
+}
+
+/// `s` ends with `e`, which is in lower case, whatever the case of `s`.
+priv fn ends_fold(s: str, e: str) -> bool {
+    if s.len() < e.len() { return false }
+    for i in 0..e.len() { if lower(s.byte(s.len() - e.len() + i)) != e.byte(i) { return false } }
+    true
+}
+
+priv fn skipped(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "target" || name == "dist"
+}
+
+/// Folders first unless `mixed`, then in the order of `sort`.
+priv fn read_dir(mut t: Tree, dir: str, depth: u64) -> Vec<Node> needs { std.sys.Fs, Native } {
+    let out: Vec<Node> = []
+    let list = std.sys.Fs.list(dir) ?? []
+    for e in list {
+        if skipped(e.name) { continue }
+        let d = e.kind == .Dir
+        if !d && !is_note(e.name) { continue }
+        out.push(Node { name: e.name.clone(), path: "$dir/${e.name}", depth, dir: d, label: if d { e.name.clone() } else { "" } })
+    }
+    let read = t.titled && out.len() <= TITLED_MAX
+    let sort = t.sort
+    let mixed = t.mixed
+    for i in 0..out.len() {
+        if !out[i].dir && (read || !t.titled || t.titles.contains(out[i].path)) { out[i].label = t.label_of(out[i].path) }
+        if sort == 2 || sort == 3 { out[i].at = Native.mtime_ns(out[i].path) }
+        if sort > 3 { out[i].at = Native.born_ns(out[i].path) }
+    }
+    out.sort_by { (a: Node, b: Node) -> std.Ordering => node_cmp(a, b, sort, mixed, read) }
+    out
+}
+
+priv fn node_cmp(a: Node, b: Node, sort: u64, mixed: bool, read: bool) -> std.Ordering {
+    if !mixed && a.dir != b.dir { return if a.dir { .Less } else { .Greater } }
+    // Folders kept together stay in the order of their names.
+    let by = if !mixed && a.dir { 0 } else { sort }
+    if by > 1 && a.at != b.at { return if (a.at > b.at) == (by % 2 == 0) { .Less } else { .Greater } }
+    let c = if read { name_cmp(a.label, b.label) } else { std.Ordering.Equal }
+    if c == .Equal { c = name_cmp(a.name, b.name) }
+    if by == 1 { c.reverse() } else { c }
+}
+
+/// What the row of the file at `path` reads: the title in it, or its name.
+pub fn Tree.label_of(mut t: Tree, path: str) -> str needs { Native } {
+    if !t.titled { return title_of(path) }
+    if t.titles.get_view(path) is .Some(s) { return if s.is_empty() { title_of(path) } else { s.to_owned() } }
+    let buf: Vec<u8> = std.Vec.filled(4096, 0)
+    let n = Native.head(path, mut buf)
+    let s = title_in(std.text.from_utf8_lossy(buf[0..n]))
+    let out = if s.is_empty() { title_of(path) } else { s.clone() }
+    t.titles.insert(path.clone(), s)
+    out
+}
+
+/// Case-insensitive, with digit runs compared as numbers.
+pub fn name_cmp(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(j)
+        if x >= '0' && x <= '9' && y >= '0' && y <= '9' {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let p = i
+            let q = j
+            while p < a.len() && a.byte(p) >= '0' && a.byte(p) <= '9' { p += 1 }
+            while q < b.len() && b.byte(q) >= '0' && b.byte(q) <= '9' { q += 1 }
+            if p - i != q - j { return if p - i < q - j { .Less } else { .Greater } }
+            while i < p {
+                if a.byte(i) != b.byte(j) { return if a.byte(i) < b.byte(j) { .Less } else { .Greater } }
+                i += 1
+                j += 1
+            }
+            continue
+        }
+        let u = lower(x)
+        let w = lower(y)
+        if u != w { return if u < w { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+pub fn Tree.open(mut t: Tree, root: str) needs { std.sys.Fs, Native } {
+    t.root = root.clone()
+    t.scroll = 0.0
+    t.indexed = false
+    t.index = []
+    t.rows = if root.is_empty() { [] } else { read_dir(mut t, root, 0) }
+}
+
+pub fn Tree.toggle(mut t: Tree, i: u64) needs { std.sys.Fs, Native } {
+    if i >= t.rows.len() || !t.rows[i].dir { return }
+    let depth = t.rows[i].depth
+    if t.rows[i].open {
+        t.rows[i].open = false
+        let e = i + 1
+        while e < t.rows.len() && t.rows[e].depth > depth { e += 1 }
+        let keep: Vec<Node> = []
+        for k in 0..t.rows.len() { if k <= i || k >= e { keep.push(t.rows[k].clone()) } }
+        t.rows = move keep
+        return
+    }
+    t.rows[i].open = true
+    let at = t.rows[i].path.clone()
+    let kids = read_dir(mut t, at, depth + 1)
+    let all: Vec<Node> = []
+    for k in 0..t.rows.len() {
+        all.push(t.rows[k].clone())
+        if k == i { for n in kids { all.push(n.clone()) } }
+    }
+    t.rows = move all
+}
+
+/// Reads the folder again, keeping open folders open.
+pub fn Tree.refresh(mut t: Tree) needs { std.sys.Fs, Native } {
+    let was: Vec<str> = []
+    for r in t.rows { if r.open { was.push(r.path.clone()) } }
+    let at = t.scroll
+    let root = t.root.clone()
+    t.open(root)
+    t.scroll = at
+    // Rows appear as their parents open, and parents come first in `was`.
+    for p in was {
+        for i in 0..t.rows.len() {
+            if t.rows[i].path == p {
+                t.toggle(i)
+                break
+            }
+        }
+    }
+}
+
+/// Opens the folders above `path` so its row shows.
+pub fn Tree.reveal(mut t: Tree, path: str) needs { std.sys.Fs, Native } {
+    if t.root.is_empty() || !path.starts_with(t.root) { return }
+    let i: u64 = 0
+    while i < t.rows.len() {
+        if t.rows[i].dir && !t.rows[i].open && path.starts_with("${t.rows[i].path}/") { t.toggle(i) }
+        i += 1
+    }
+}
+
+/// Lists every note below the root, breadth first.
+pub fn Tree.build_index(mut t: Tree) needs { std.sys.Fs } {
+    if t.indexed { return }
+    t.indexed = true
+    t.index = []
+    if t.root.is_empty() { return }
+    let dirs: Vec<str> = [""]
+    let i: u64 = 0
+    while i < dirs.len() && t.index.len() < INDEX_LIMIT {
+        let rel = dirs[i].clone()
+        i += 1
+        let list = std.sys.Fs.list("${t.root}/$rel") ?? []
+        for e in list {
+            if skipped(e.name) { continue }
+            let p: str = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            if e.kind == .Dir { dirs.push(p) } else if is_note(e.name) { t.index.push(p) }
+        }
+    }
+}

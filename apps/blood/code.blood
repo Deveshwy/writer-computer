@@ -1,0 +1,261 @@
+/// Code blocks: long lines slide sideways, the whole block together, and a button copies the code.
+namespace writer
+
+/// How far one block is slid, by its first line.
+@derive(Copy)
+pub struct Slide { pub first: u64, pub x: f32 }
+
+/// The code block under the pointer.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub on: bool = false
+    pub first: u64 = 0
+    pub last: u64 = 0
+    /// Characters in its longest line.
+    pub chars: u32 = 0
+    /// The text it was found in.
+    pub rev: u64 = 0
+    pub born: u64 = 0
+}
+
+/// Lines of code are laid out on one row, however long.
+pub const NO_WRAP: f32 = 1.0e7
+/// Space kept between the caret and the edge of a slid block.
+const SLIDE_EDGE: f32 = 12.0
+
+/// The code block line `i` is in, with its fences.
+pub fn area_at(d: Doc, i: u64) -> Area {
+    let first = i
+    while first > 0 && d.lines[first].state >= FENCE { first -= 1 }
+    if classify(d.lines[first].state, d.lines[first].text).kind != .Fence || d.lines[first].state != 0 { return Area {} }
+    let last = first
+    let most: u32 = 0
+    while last + 1 < d.lines.len() && d.lines[last + 1].state >= FENCE {
+        last += 1
+        most = std.num.max(most, d.lines[last].chars)
+    }
+    Area { on: true, first, last, chars: most, rev: d.rev, born: d.born }
+}
+
+/// The code in a block, without its fences.
+pub fn code_in(d: Doc, r: Area) -> str {
+    let out: str = ""
+    let end = if r.last > r.first && next_state(d.lines[r.last].state, d.lines[r.last].text) == 0 { r.last } else { r.last + 1 }
+    for i in (r.first + 1)..end {
+        if i > r.first + 1 { out.push("\n") }
+        out.push(d.lines[i].text)
+    }
+    out
+}
+
+/// Right edge of the first row of a line.
+pub fn right_of(l: Lay) -> f32 {
+    if l.rows.is_empty() || l.rows[0].r1 == l.rows[0].r0 { return 0.0 }
+    let r = l.runs[(l.rows[0].r1 - 1).to_u64()]
+    r.x + r.w
+}
+
+/// Follows the slid blocks through the edits since the last time.
+fn Ed.carry_slides(mut e: Ed) {
+    if e.slides_rev == e.doc.rev && e.slides_born == e.doc.born { return }
+    if !e.slides.is_empty() {
+        let kept: Option<Kept> = if e.slides_born == e.doc.born { e.doc.since(e.slides_rev) } else { .None }
+        let out: Vec<Slide> = []
+        if kept is .Some(k) {
+            let n = e.doc.lines.len()
+            for s in e.slides {
+                let first = s.first
+                if first >= k.lo {
+                    if first < e.slides_lines - k.tail {
+                        // The fence itself changed; it is still this block if the line still opens one.
+                        if first >= n { continue }
+                    } else { first = first + n - e.slides_lines }
+                }
+                if e.doc.lines[first].state == 0 && classify(0, e.doc.lines[first].text).kind == .Fence { out.push(Slide { first, x: s.x }) }
+            }
+        }
+        e.slides = move out
+    }
+    e.slides_rev = e.doc.rev
+    e.slides_born = e.doc.born
+    e.slides_lines = e.doc.lines.len()
+}
+
+/// How far line `i` is slid.
+fn Ed.slide_on(mut e: Ed, i: u64) -> f32 {
+    if e.slides.is_empty() { return 0.0 }
+    let l: view Line = e.doc.lines[i]
+    if l.state < FENCE && classify(l.state, l.text).kind != .Fence { return 0.0 }
+    let first = e.kit.span_at(e.doc, i).first
+    for s in e.slides { if s.first == first { return s.x } }
+    0.0
+}
+
+/// The same for a line in view.
+pub fn Ed.slid(e: Ed, line: u64) -> f32 {
+    for s in e.shown { if s.line == line { return s.slide } }
+    0.0
+}
+
+fn Ed.set_slide(mut e: Ed, first: u64, x: f32) {
+    e.carry_slides()
+    let out: Vec<Slide> = []
+    for s in e.slides { if s.first != first { out.push(s) } }
+    if x > 0.0 { out.push(Slide { first, x }) }
+    e.slides = move out
+}
+
+/// How far a block can slide: its longest line less the room there is.
+pub fn Ed.slide_room(e: Ed, r: Area) -> f32 needs { ui.WindowHost } {
+    let size = round_half(e.look.size * 0.875)
+    let cw = offsets(e.look.host, "0000000000", size, e.look.faces.mono, [10])[0] / 10.0
+    let wide = r.chars.to_f32() * cw
+    for s in e.shown {
+        if s.line < r.first || s.line > r.last { continue }
+        if e.doc.lines[s.line].lay is .Some(b) { wide = std.num.max(wide, right_of(b.view()) - b.view().inset) }
+    }
+    std.num.max((wide - (e.look.width - e.look.size * 2.0)).ceil(), 0.0)
+}
+
+/// Slides the block of the caret so the caret can be seen.
+fn Ed.reveal_x(mut e: Ed, p: Pos) needs { ui.WindowHost } {
+    if e.doc.lines[p.line].state < FENCE { return }
+    e.carry_slides()
+    let first = e.kit.span_at(e.doc, p.line).first
+    let was: f32 = 0.0
+    for s in e.slides { if s.first == first { was = s.x } }
+    let (x, left) = if e.doc.lines[p.line].lay is .Some(b) {
+        let l: view Lay = b.view()
+        if !(l.block.kind is .Code | .Fence) { return }
+        (x_at(e.look.host, e.doc.lines[p.line].text, l, e.row_at(p), p.col), l.inset)
+    } else { return }
+    let right = e.look.width - e.look.size
+    let to = was
+    if x - to > right { to = x - right + SLIDE_EDGE }
+    if x - to < left { to = if x <= left { 0.0 } else { std.num.max(x - left - SLIDE_EDGE, 0.0) } }
+    if to != was { e.set_slide(first, to) }
+}
+
+/// The block at a height of the view, from memory when it is the one the pointer was over.
+fn App.area_over(a: App, y: f32) -> Area {
+    let e: view Ed = a.notes[a.cur].ed
+    for s in e.shown {
+        let line: view Line = e.doc.lines[s.line]
+        if y < s.y || y >= s.y + line.h { continue }
+        let .Some(b) = line.lay else { return Area {} }
+        if !(b.view().block.kind is .Code | .Fence) { return Area {} }
+        let was = a.over.area
+        if was.on && was.rev == e.doc.rev && was.born == e.doc.born && s.line >= was.first && s.line <= was.last { return was }
+        return area_at(e.doc, s.line)
+    }
+    Area {}
+}
+
+/// The block the pointer is over, while the text is as it was then.
+priv fn App.area_now(a: App) -> Option<Area> {
+    let r = a.over.area
+    let d: view Doc = a.notes[a.cur].ed.doc
+    if r.on && r.rev == d.rev && r.born == d.born { .Some(r) } else { .None }
+}
+
+/// Slides the block at a height of the view. False when there is none, or nothing to slide.
+fn App.slide(mut a: App, y: f32, d: f32) -> bool needs { ui.WindowHost, Native } {
+    let r = a.area_over(y)
+    if !r.on { return false }
+    let c = a.cur
+    let room = a.notes[c].ed.slide_room(r)
+    a.notes[c].ed.carry_slides()
+    let was: f32 = 0.0
+    for s in a.notes[c].ed.slides { if s.first == r.first { was = s.x } }
+    if room <= 0.0 && was == 0.0 { return false }
+    a.notes[c].ed.set_slide(r.first, std.num.clamp(was + d, 0.0, room))
+    a.notes[c].ed.settle()
+    true
+}
+
+fn App.copy_code(mut a: App) needs { ui.WindowHost } {
+    let .Some(r) = a.area_now() else { return }
+    // Pictures of the app are taken without touching the clipboard.
+    if a.live { let _ = ui.WindowHost.clipboard_write(a.host, code_in(a.notes[a.cur].ed.doc, r)) }
+    a.copied = r.first + 1
+}
+
+/// Whether a point is on the copy button. The page handles it, as a button of its own would take the
+/// pointer from the page and so hide itself.
+fn App.on_copy(a: App, x: f32, y: f32) -> bool {
+    let .Some(r) = a.area_now() else { return false }
+    if a.quiet { return false }
+    let (width, cx) = a.column()
+    let right = cx + width - 5.0
+    for s in a.notes[a.cur].ed.shown { if s.line == r.first { return x >= right - 26.0 && x < right && y >= s.y + 5.0 && y < s.y + 31.0 } }
+    false
+}
+
+/// The copy button and the scroll thumb of the block under the pointer. Drawn inside the editor's node.
+fn code_tools(a: App, shift: f32, mut v: ui.View<Msg>) needs { ui.WindowHost } {
+    let .Some(r) = a.area_now() else { return }
+    if a.quiet || a.dragging { return }
+    let p = a.pal
+    let e: view Ed = a.notes[a.cur].ed
+    let (width, cx) = a.column()
+    for s in e.shown {
+        let .Some(b) = e.doc.lines[s.line].lay else { continue }
+        let l: view Lay = b.view()
+        let left = cx + shift + l.inset - e.look.size
+        let w = width - l.inset + e.look.size
+        if s.line == r.first {
+            let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: s.y + 5.0, sticky: .None, count: 1 }
+            v.list("code-copy", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+                v.row("r", ui.Box { w: .Fill, h: .Fixed(26.0) }, |mut v| {
+                    v.spacer("x", .Fixed(left + w - 31.0), .Fixed(1.0))
+                    let st = v.style(ui.Style { bg: .Some(if a.over.hot { p.press } else { p.code }), radius: 6.0 })
+                    v.stack("b", ui.Box { style: st, w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center }, |mut v| {
+                        v.describe(0, "Copy Code")
+                        draw_icon(mut v, "i", if a.copied == r.first + 1 { .Done } else { .Copy }, 26.0, 14.0, p.dim)
+                    })
+                })
+            })
+        }
+        if s.line == r.last {
+            let room = e.slide_room(r)
+            if room > 0.0 {
+                let track = w - 6.0
+                let seen = w - e.look.size * 2.0
+                let tw = std.num.max(track * seen / (seen + room), 24.0)
+                let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: s.y + l.h - l.tail - 9.0, sticky: .None, count: 1 }
+                v.list("code-thumb", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+                    v.row("r", ui.Box { w: .Fill, h: .Fixed(6.0) }, |mut v| {
+                        v.spacer("x", .Fixed(left + 3.0 + (track - tw) * std.num.clamp(s.slide / room, 0.0, 1.0)), .Fixed(1.0))
+                        let st = v.style(ui.Style { bg: .Some(p.dim.with_alpha(0.45)), radius: 3.0 })
+                        v.stack("t", ui.Box { style: st, w: .Fixed(tw), h: .Fixed(6.0) }, |mut v| {})
+                    })
+                })
+            }
+        }
+    }
+}
+
+/// Lines of code too long for the block, or slid, each clipped to the block. Drawn inside the
+/// editor's node.
+fn code_lines(a: App, shift: f32, mut v: ui.View<Msg>) needs { ui.WindowHost } {
+    let e: view Ed = a.notes[a.cur].ed
+    let (width, cx) = a.column()
+    for s in e.shown {
+        let .Some(b) = e.doc.lines[s.line].lay else { continue }
+        let l: view Lay = b.view()
+        if !is_boxed(l, s, width) { continue }
+        let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: s.y, sticky: .None, count: 1 }
+        v.list("code${s.line}", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+            v.row("r", ui.Box { w: .Fill, h: .Fixed(l.h - l.tail) }, |mut v| {
+                v.spacer("x", .Fixed(cx + shift + l.inset - e.look.size), .Fixed(1.0))
+                let st = v.style(ui.Style { clip_children: true })
+                v.stack("clip", ui.Box { style: st, w: .Fixed(width - l.inset + e.look.size), h: .Fill }, |mut v| {
+                    v.stack("t", ui.Box { w: .Fill, h: .Fill }, |mut v| { paint_lines(a, shift, mut v, s.line) })
+                })
+            })
+        })
+    }
+}
+
+/// Whether a line is drawn by `code_lines` and not on the page itself.
+pub fn is_boxed(l: Lay, s: Shown, width: f32) -> bool { (l.block.kind is .Code | .Fence) && (s.slide > 0.0 || right_of(l) > width) }

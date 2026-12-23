@@ -1,0 +1,506 @@
+/// Randomized edits checked against a plain string model, and the files around a save.
+namespace writer
+
+/// A small repeatable generator.
+pub struct Rng { x: u64 }
+
+pub fn Rng.next(mut r: Rng, n: u64) -> u64 {
+    r.x = (r.x * 48271) % 2147483647
+    (r.x >> 4) % n
+}
+
+priv const BITS: [str; 40] = [
+    "a", "word", " ", "  ", ".", "é", "e\u{301}", "日本", "語。", "👩‍👩‍👧", "👍🏽", "🇫🇷", "שלום", "مرحبا", "\t", "*", "**", "_", "`", "```", "~~", "[x](y)", "[[w]]",
+    "- ", "1. ", "> ", "# ", "---", "$$$$", "$$", "|", "(", "[", "\"", "'", "don't", "–", "“q”", "- [ ] ", "http://a.b/c_d"
+]
+
+priv const PASTES: [str; 10] = [
+    "one\ntwo", "\n", "a\n\nb\n", "- x\n- y\n  - z", "```\ncode\n```", "---\nk: v\n---\n", "> q\n> r", "👩‍👩‍👧\né", "|a|b|\n|-|-|\n|1|2|", "$$$$\nx\n$$$$"
+]
+
+/// Offset of `p` in the text joined by newlines.
+priv fn flat(d: Doc, p: Pos) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.line { n += d.lines[i].text.len() + 1 }
+    n + p.col
+}
+
+priv fn joined(d: Doc) -> str {
+    let o: str = ""
+    for i in 0..d.lines.len() {
+        if i > 0 { o.push("\n") }
+        o.push(d.lines[i].text)
+    }
+    o
+}
+
+priv fn on_grapheme(t: str, col: u64) -> bool {
+    if col == t.len() { return true }
+    let i: u64 = 0
+    while i < col { i = std.text.next_grapheme(t, i) }
+    i == col
+}
+
+/// Everything that must hold after any command.
+pub fn sound(e: Ed, what: str, step: u64) {
+    let d: view Doc = e.doc
+    let f = Doc.from_text(joined(d))
+    let ok = f.lines.len() == d.lines.len() && f.words == d.words && f.chars == d.chars && f.paras == d.paras
+    if !ok { dbg(what.clone()); dbg(step); dbg(joined(d)); dbg((d.words, f.words, d.chars, f.chars)) }
+    assert ok
+    for i in 0..f.lines.len() {
+        if f.lines[i].state != d.lines[i].state { dbg(what.clone()); dbg(step); dbg(i); dbg((d.lines[i].state, f.lines[i].state)); dbg(joined(d)) }
+        assert f.lines[i].state == d.lines[i].state
+    }
+    assert !d.sels.is_empty()
+    for k in 0..d.sels.len() {
+        for p in [d.sels[k].anchor, d.sels[k].head] {
+            let good = p.line < d.lines.len() && p.col <= d.lines[p.line].text.len() && d.lines[p.line].text.is_char_boundary(p.col)
+            if !good { dbg(what.clone()); dbg(step); dbg(p); dbg(joined(d)) }
+            assert good
+        }
+    }
+}
+
+priv struct Shot { text: str, sels: Vec<Sel> }
+
+priv fn fuzz(seed: u64, steps: u64, start: str) needs { ui.WindowHost, Native } {
+    let r = Rng { x: seed * 7919 + 1 }
+    let e = Ed.of(start)
+    let back: Vec<Shot> = []
+    for step in 0..steps {
+        e.now_ns += r.next(2) * 700_000_000
+        let was = joined(e.doc)
+        let file = e.doc.to_text()
+        let sels = e.doc.sels.clone()
+        let depth = e.doc.undos.len()
+        let op = r.next(44)
+        let model: Option<str> = .None
+        let what: str = "op $op"
+        if op < 10 {
+            let t = if op < 8 { BITS[r.next(BITS.len())].clone() } else { PASTES[r.next(PASTES.len())].clone() }
+            what = "insert $t"
+            merge_sels(mut e.doc)
+            let sels = e.doc.sels.clone()
+            let m = was.clone()
+            let k = sels.len()
+            while k > 0 {
+                k -= 1
+                let a = flat(e.doc, sels[k].lo())
+                let b = flat(e.doc, sels[k].hi())
+                let l: view str = m[..a]
+                let q: view str = m[b..]
+                m = "$l$t$q"
+            }
+            model = .Some(m)
+            e.insert(t, if r.next(2) == 0 { K_TYPE } else { 0 })
+        }
+        else if op < 14 { e.typed(BITS[r.next(BITS.len())].clone()) }
+        else if op == 14 { e.enter() }
+        else if op == 15 { e.indent(false) }
+        else if op == 16 { e.indent(true) }
+        else if op < 22 {
+            let to: Move = match op { 17 => .Left, 18 => .Right, 19 => .WordLeft, 20 => .WordRight, _ => .LineStart }
+            e.erase(to)
+        }
+        else if op == 22 { e.toggle(["**", "*", "~~", "`"][r.next(4)]) }
+        else if op == 23 { e.link() }
+        else if op == 24 { e.heading(r.next(7)) }
+        else if op == 25 { e.mark_lines([Mark.Bullet, Mark.Number, Mark.Task, Mark.Quote][r.next(4)]) }
+        else if op == 26 { e.shift_lines(r.next(2) == 0, r.next(3) == 0) }
+        else if op == 27 { e.delete_lines() }
+        else if op == 28 { e.open_line(r.next(2) == 0) }
+        else if op == 29 { e.select_next(r.next(4) == 0) }
+        else if op == 30 { e.doc.undo() }
+        else if op == 31 { e.doc.redo() }
+        else if op == 32 { e.paste(PASTES[r.next(PASTES.len())]) }
+        else if op == 33 { e.tick(e.head().line) }
+        else if op == 34 {
+            let p = pos(r.next(e.doc.lines.len()), 0)
+            p.col = r.next(e.doc.lines[p.line].text.len() + 1)
+            let t: view str = e.doc.lines[p.line].text
+            let g: u64 = 0
+            while g < p.col { g = std.text.next_grapheme(t, g) }
+            p.col = g
+            e.doc.sels.push(Sel.at(p))
+            merge_sels(mut e.doc)
+        }
+        else if op == 40 { e.transpose() }
+        else if op == 41 {
+            // The popup only follows a letter.
+            let p = e.head()
+            if p.col > 0 && is_word_byte(e.doc.lines[p.line].text.byte(p.col - 1)) && e.doc.lines[p.line].text.byte(p.col - 1) < 0x80 { e.accent(1, "é") }
+        }
+        else if op == 42 {
+            let t = e.copied()
+            if e.is_carets() && e.doc.sels.len() == 1 { e.paste_lines(t) } else { e.paste(t) }
+        }
+        else if op == 43 { e.doc.become(Doc.from_text("${e.doc.to_text()}\nmore")) }
+        else {
+            let m = [Move.Left, Move.Right, Move.WordLeft, Move.WordRight, Move.Up, Move.Down, Move.LineStart, Move.LineEnd, Move.DocStart, Move.DocEnd, Move.PageUp, Move.PageDown][r.next(12)]
+            what = "move"
+            e.go(m, r.next(3) == 0)
+            assert joined(e.doc) == was
+            for s in e.doc.sels {
+                let good = on_grapheme(e.doc.lines[s.head.line].text, s.head.col)
+                if !good { dbg(step); dbg(s.head); dbg(e.doc.lines[s.head.line].text.clone()) }
+                assert good
+            }
+        }
+        sound(e, what, step)
+        if (op >= 35 && op < 40) || (joined(e.doc) != was && op != 31) {
+            for k in 1..e.doc.sels.len() {
+                let good = e.doc.sels[k - 1].hi() <= e.doc.sels[k].lo()
+                if !good { dbg(what.clone()); dbg(step) }
+                assert good
+            }
+        }
+        if model is .Some(m) {
+            if m != joined(e.doc) { dbg(what.clone()); dbg(was.clone()); dbg(joined(e.doc)); dbg(m.clone()) }
+            assert m == joined(e.doc)
+        }
+        // One entry in `back` per undo step.
+        let now = e.doc.undos.len()
+        if now > depth { back.push(Shot { text: file, sels }) }
+        else if now == 0 { back.clear() }
+        else if now < depth { let _ = back.pop() ?? Shot { text: "", sels: [] } }
+        assert back.len() == now
+        if r.next(60) == 0 {
+            let last = e.doc.to_text()
+            let n = back.len()
+            while n > 0 {
+                n -= 1
+                let _ = e.doc.undo()
+                if e.doc.to_text() != back[n].text { dbg(step); dbg(n); dbg(e.doc.to_text()); dbg(back[n].text.clone()) }
+                assert e.doc.to_text() == back[n].text
+                sound(e, "undo", step)
+            }
+            for _ in 0..back.len() {
+                let _ = e.doc.redo()
+                sound(e, "redo", step)
+            }
+            let same = e.doc.to_text() == last
+            if !same { dbg(step); dbg(last.clone()); dbg(e.doc.to_text()) }
+            assert same
+            if e.doc.lines.len() > 60 || last.len() > 3000 {
+                e = Ed.of(start)
+                back.clear()
+            }
+        }
+    }
+}
+
+test "random edits match a string model" {
+    let starts = [
+        "# Title\n\nSome *text* with 日本語 and e\u{301}.\n\n- one\n  - two\n1. x\n2. y\n\n```js\nlet a\n```\n\nend",
+        "", "\n\n\n", "one line, no end", "---\ntitle: x\n---\n\ntext",
+        "- a\n  - b\n    1. c\n    2. d\n\n   text\n- e\n\t- f\n\t\t- g\n> - q\n> - r",
+        "a\r\nb\r\nc\r\n", "a\r\nb\nc\r\nd\n\r\ne", "\u{FEFF}# mark\nx",
+        "👩‍👩‍👧👍🏽🇫🇷🇯🇵\nשלום עולם مرحبا\ne\u{301}\u{302}o\u{308}\n한국어 テスト ひらがな漢字"
+    ]
+    provide { ui.WindowHost, Native } {
+        for seed in 0..40 { fuzz(seed, 1000, starts[seed % starts.len()]) }
+    }
+}
+
+test "one long line" {
+    let r = Rng { x: 5 }
+    let t: str = ""
+    while t.len() < 200_000 { t.push(BITS[r.next(BITS.len())]) }
+    provide { ui.WindowHost, Native } {
+        let e = Ed.of(t)
+        let was = joined(e.doc)
+        for i in 0..60 {
+            let c = std.num.min(r.next(200_000), e.doc.lines[0].text.len() - 1)
+            let l: view str = e.doc.lines[0].text
+            while (l.byte(c) & 0xC0) == 0x80 { c -= 1 }
+            e.doc.sels = [Sel.at(pos(0, c))]
+            if i % 6 == 0 { e.go(.WordRight, false) }
+            else if i % 6 == 1 { e.typed("(") }
+            else if i % 6 == 2 { e.erase(.WordLeft) }
+            else if i % 6 == 3 { e.toggle("**") }
+            else if i % 6 == 4 { e.go(.Down, false) }
+            else { e.erase(.Left) }
+            e.reveal()
+        }
+        sound(e, "long", 0)
+        while e.doc.undo() {}
+        assert joined(e.doc) == was
+    }
+}
+
+test "new text from disk is one edit" {
+    let parts = ["a", "b", "", "- c", "```", "\r\nd", "e\u{301}"]
+    let r = Rng { x: 77 }
+    for _ in 0..3000 {
+        let was: str = ""
+        let now: str = ""
+        for _ in 0..r.next(7) { was.push("${parts[r.next(7)]}\n") }
+        for _ in 0..r.next(7) { now.push("${parts[r.next(7)]}\n") }
+        let e = Ed.of(was)
+        e.doc.sels = [Sel.at(e.doc.end())]
+        e.doc.become(Doc.from_text(now))
+        check(e.doc.to_text(), now)
+        sound(e, now, 0)
+        if e.doc.undos.is_empty() { continue }
+        e.doc.undo()
+        check(joined(e.doc), was.replace("\r\n", "\n"))
+        e.doc.redo()
+        check(e.doc.to_text(), now)
+    }
+}
+
+/// `text` with `|` at the caret, or around the selection, run through `f` and shown the same way.
+priv fn typed_in(text: str, f: |mut Ed| -> ()) -> str {
+    let at: Vec<u64> = []
+    let raw: Vec<u8> = []
+    for i in 0..text.len() {
+        if text.byte(i) == '|' { at.push(raw.len()) } else { raw.push(text.byte(i)) }
+    }
+    let plain = std.text.from_utf8(raw) ?? ""
+    let e = Ed.of(plain)
+    let a = end_of(Pos {}, plain[..at[0]])
+    let b = end_of(Pos {}, plain[..at[at.len() - 1]])
+    e.doc.sels = [Sel { anchor: a, head: b }]
+    f(mut e)
+    sound(e, text, 0)
+    if at.len() > 1 { return e.doc.to_text() }
+    let p = e.head()
+    let _ = e.doc.edit(p, p, "|")
+    e.doc.to_text()
+}
+
+pub fn check(got: str, want: str) {
+    if got != want { dbg(got.clone()); dbg(want.clone()) }
+    assert got == want
+}
+
+test "enter in lists and quotes" {
+    let cases = [
+        ("- foo|", "- foo\n- |"), ("+ foo|", "+ foo\n+ |"), ("- a\n  - b|", "- a\n  - b\n  - |"), ("- |", "|"),
+        ("# S\n\n1. Only step\n2. |", "# S\n\n1. Only step\n|"), ("1. a\n2. b\n   1. x\n   2. |", "1. a\n2. b\n   1. x\n3. |"),
+        ("- a\n- b\n- |\n## Next", "- a\n- b\n|\n## Next"), ("- [ ] |", "|"), ("- a\n- [ ] |\n- b", "- a\n|\n- b"),
+        ("- a\n  - |", "- a\n- |"), ("- a\n  - b\n    - |", "- a\n  - b\n  - |"), ("- a\n  - b\n    - [ ] |", "- a\n  - b\n  - [ ] |"),
+        ("- a\n\n  - |", "- a\n\n- |"), ("- a\n\t- b\n\t  - |", "- a\n\t- b\n\t- |"), ("- a\n  - b\n    - c|d", "- a\n  - b\n    - c\n    - |d"),
+        ("|- foo", "\n|- foo"), ("> a\n> |", "> a\n|"), ("> > a\n> > |", "> > a\n> |"), ("> - a\n> - |", "> - a\n> |"),
+        ("9. a|\n10. b", "9. a\n10. |\n11. b"), ("```\n\tx|\n```", "```\n\tx\n\t|\n```"), ("1. a\n2. |b\n3. c", "1. a\n2. \n3. |b\n4. c")
+    ]
+    for c in cases { check(typed_in(c.0, |mut e| e.enter()), c.1) }
+}
+
+test "backspace at the start of an item" {
+    provide { ui.WindowHost, Native } {
+        let cases = [
+            ("  - |foo", "|foo"), ("- |foo", "|foo"), ("- a\n- |foo", "- a\n|foo"), ("- a\n- [ ] |", "- a\n|"), ("- a\n  - |b", "- a\n|b"),
+            ("- a\n  - b\n    - |c", "- a\n  - b\n  |c"), ("- a\n  - b\n    |- c", "- a\n  - b\n  |- c"), ("- a\n\t- b\n\t\t|- c", "- a\n\t- b\n\t|- c"),
+            ("1. a\n   |- b", "1. a\n|- b"), ("- a\n\t- b\n\t\t- |c", "- a\n\t- b\n\t|c"), ("- a\n|- b", "- a|- b"), ("- fo|o", "- f|o"),
+            ("> |q", "|q"), ("> > |q", "> |q"), ("> - |q", "> |q"), ("1. |a", "|a"), ("```\n- |x\n```", "```\n-|x\n```"), ("# |a", "#|a"),
+            ("(|)", "|"), ("`|`", "|"), ("e\u{301}|", "|"), ("a👩‍👩‍👧|", "a|")
+        ]
+        for c in cases { check(typed_in(c.0, |mut e| e.erase(.Left)), c.1) }
+    }
+}
+
+test "tab nests items" {
+    let cases = [
+        ("- a\n- b|", "- a\n  - b|"), ("- a\n- [ ] b|", "- a\n  - [ ] b|"), ("- a\n  - b\n  - c|", "- a\n  - b\n    - c|"), ("- a|", "- a|"), ("- a\n  - b|", "- a\n  - b|"),
+        ("* a\n- b|", "* a\n  - b|"), ("1. a\n- b|", "1. a\n   - b|"), ("1. a\n2. b|", "1. a\n   1. b|"), ("1. a\n2. b\n3. |", "1. a\n2. b\n   1. |"),
+        ("1. a\n   1. x\n2. |", "1. a\n   1. x\n   2. |"), ("- a\n\t- b\n\t- c|", "- a\n\t- b\n\t  - c|"), ("- a\n  - b\n   - c\n  - d|", "- a\n  - b\n   - c\n     - d|"),
+        ("- a\n\n- b|", "- a\n\n  - b|"), ("- a\n\npara\n\n- b|", "- a\n\npara\n\n- b|"), ("- a\n- b one|\n  b two\n  b three", "- a\n  - b one|\n    b two\n    b three"),
+        ("- a\n- b one|\nb two", "- a\n  - b one|\nb two"), ("- a\n- [ ] b|\n  b two\n\n  second", "- a\n  - [ ] b|\n    b two\n\n    second"), ("text|", "text    |")
+    ]
+    for c in cases { check(typed_in(c.0, |mut e| e.indent(false)), c.1) }
+    let spans = [
+        ("- a\n|- b\n- c|", "- a\n  - b\n  - c"), ("|- a\npara\n- b|", "- a\npara\n  - b"), ("- x\n|- a\n  - b\n    - c|", "- x\n  - a\n    - b\n      - c"),
+        ("- a\n|- b\n  - c\n- d|", "- a\n  - b\n    - c\n  - d"), ("|- a\n  - b\n    - c|", "- a\n  - b\n    - c"), ("- a\n  |- b\n  - c|", "- a\n  - b\n    - c"),
+        ("- x\n|- a\n  a two\n  - b\n    b two|", "- x\n  - a\n    a two\n    - b\n      b two"), ("|a\nb|", "  a\n  b")
+    ]
+    for c in spans { check(typed_in(c.0, |mut e| e.indent(false)), c.1) }
+}
+
+test "shift-tab lifts items" {
+    let cases = [
+        ("1. a\n2. b\n   1. x\n   2. |", "1. a\n2. b\n   1. x\n3. |"), ("- a\n  - b|", "- a\n- b|"), ("- a\n  - b\n    - c|", "- a\n  - b\n  - c|"), ("- a|", "- a|"),
+        ("1. a\n   - b|", "1. a\n- b|"), ("- a\n\t- b\n\t  - c|", "- a\n\t- b\n\t- c|"), ("- a\n\t- b|", "- a\n- b|"), ("- a\n  - b\n   - c|\n  - d", "- a\n  - b\n- c|\n  - d"),
+        ("- a\n\n  - b|", "- a\n\n- b|"), ("- a\n  - b one|\n    b two", "- a\n- b one|\n  b two"), ("- a\n  - b one|\n b two", "- a\n- b one|\n b two")
+    ]
+    for c in cases { check(typed_in(c.0, |mut e| e.indent(true)), c.1) }
+    let spans = [
+        ("- a\n|  - b\n  - c|", "- a\n- b\n- c"), ("- x\n|  - a\n    - b\n      - c|", "- x\n- a\n  - b\n    - c"), ("- x\n|\t- a\n\t  - b|", "- x\n- a\n  - b")
+    ]
+    for c in spans { check(typed_in(c.0, |mut e| e.indent(true)), c.1) }
+}
+
+// ---- Marks against CommonMark: both sides become the shown letters, each with its styles.
+
+priv fn letter(mut o: str, c: str, bits: u32) {
+    o.push(c)
+    if (bits & S_BOLD) != 0 { o.push("B") }
+    if (bits & S_ITALIC) != 0 { o.push("I") }
+    if (bits & S_CODE) != 0 { o.push("C") }
+    if (bits & S_LINK) != 0 { o.push("L") }
+    if (bits & S_STRIKE) != 0 { o.push("S") }
+}
+
+priv fn ours(t: str) -> str {
+    let f: Vec<u32> = std.Vec.filled(t.len(), 0)
+    inline(t, 0, mut f)
+    let o: str = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let e = i + char_len(t.byte(i))
+        if (f[i] & S_MARK) == 0 { letter(mut o, t[i..e], f[i]) }
+        i = e
+    }
+    o
+}
+
+priv fn theirs(t: str) -> str {
+    let h = md.to_html_with(t, md.Options.gfm())
+    let o: str = ""
+    let on: Vec<u32> = []
+    let i: u64 = 0
+    while i < h.len() {
+        let c = h.byte(i)
+        if c == '<' {
+            let e = h.find_from(">", i) ?? (h.len() - 1)
+            let tag: view str = h[i + 1..e]
+            if tag.starts_with("/") { let _ = on.pop() ?? 0 }
+            else { on.push(if tag == "strong" { S_BOLD } else if tag == "em" { S_ITALIC } else if tag == "code" { S_CODE } else if tag.starts_with("a ") { S_LINK } else if tag == "del" { S_STRIKE } else { 0 }) }
+            i = e + 1
+            continue
+        }
+        let bits: u32 = 0
+        for b in on { bits = bits | b }
+        if c == '&' {
+            let e = h.find_from(";", i) ?? i
+            let n: view str = h[i + 1..e]
+            letter(mut o, if n == "lt" { "<" } else if n == "gt" { ">" } else if n == "amp" { "&" } else { "\"" }, bits)
+            i = e + 1
+            continue
+        }
+        let e = i + char_len(c)
+        if c != '\n' { letter(mut o, h[i..e], bits) }
+        i = e
+    }
+    o
+}
+
+test "marks match CommonMark" {
+    let bits = ["a", "b", " ", " ", "*", "*", "**", "_", "__", "`", "``", "\\", "[", "]", "](u)", "(", ")", "~~", "“", "”", "é", ".", "***", "—"]
+    let r = Rng { x: 4242 }
+    let bad: u64 = 0
+    for _ in 0..30000 {
+        let t: str = "x"
+        for _ in 0..(3 + r.next(9)) { t.push(bits[r.next(bits.len())]) }
+        t.push("y")
+        // One tilde strikes on GitHub, not here, and `[[` opens a wiki link here, not there.
+        if t.contains("\\~") || t.contains("[[") { continue }
+        let a = ours(t)
+        let b = theirs(t)
+        if a != b {
+            bad += 1
+            if bad < 40 { dbg("$t   OURS $a   THEIRS $b") }
+        }
+    }
+    dbg(bad)
+    assert bad == 0
+}
+
+/// One letter per line: `c` code, `f` fence, `.` anything else.
+priv fn kinds_of(text: str) -> str {
+    let d = Doc.from_text(text)
+    let o: str = ""
+    for l in d.lines { o.push(match classify(l.state, l.text).kind { .Code => "c", .Fence => "f", .Math => "m", .Front => "y", _ => "." }) }
+    o
+}
+
+test "fences in lists and quotes" {
+    check(kinds_of("- ```js\n  a\n  ```\ntext"), ".cf.")
+    check(kinds_of("1. ```\n   a\n   ```\ntext"), ".cf.")
+    check(kinds_of("> ```\n> a\ntext\nmore"), "fc..")
+    check(kinds_of("> ```\n> a\n> ```\ntext"), "fcf.")
+    check(kinds_of("> - ```\n>   a\n>   ```\n> b"), ".cf.")
+    check(kinds_of("```md\n> ```\nx\n```\ny"), "fccf.")
+    check(kinds_of("~~~\n```\n~~~\nx"), "fcf.")
+    check(kinds_of("````\n```\n````\nx"), "fcf.")
+    check(kinds_of("``` a`b\nx"), "..")
+    assert classify(0, "-\tx").kind == .Bullet
+    assert classify(0, "#\tx").kind == .Heading
+}
+
+test "addresses" {
+    check(ours("see https://en.wikipedia.org/wiki/A_(b)"), "see hLtLtLpLsL:L/L/LeLnL.LwLiLkLiLpLeLdLiLaL.LoLrLgL/LwLiLkLiL/LAL_L(LbL)L")
+    check(ours("(https://a.b)"), "(hLtLtLpLsL:L/L/LaL.LbL)")
+    check(ours("<me@a.b>"), "mLeL@LaL.LbL")
+    assert target_at("`[x](y)`", 3) == .None
+    assert target_at("[x](a (1).md)", 1) == .None
+    assert target_at("[x](a(1).md \"t\")", 1) == .Some(.Url("a(1).md"))
+    assert target_at("[x](<a b.md>)", 1) == .Some(.Url("a b.md"))
+}
+
+test "prices are not math" {
+    assert "$$".len() == 1
+    for t in ["$$5 and $$10", "from $$5-$$10 each", "it cost $$20,000 or $$30,000.", "US$$5", "$$", "$$$$", "a $$ b $$ c"] {
+        let f: Vec<u32> = std.Vec.filled(t.len(), 0)
+        inline(t, 0, mut f)
+        for x in f { assert (x & S_MATH) == 0 }
+    }
+    let t = "$$5 and $$10, but $$x^2$$"
+    let f: Vec<u32> = std.Vec.filled(t.len(), 0)
+    inline(t, 0, mut f)
+    let math: str = ""
+    for i in 0..t.len() { if (f[i] & S_MATH) != 0 { math.push(t[i..i + 1]) } }
+    check(math, "x^2")
+    check(kinds_of("$$5 a day\nmore"), "..")
+    let two = "$$$$"
+    check(kinds_of("${two}x$two is nice\nmore"), "..")
+    check(kinds_of("${two}x$two\nmore"), "m.")
+    check(kinds_of("$two\nx\n$two\nmore"), "mmm.")
+    check(kinds_of("$two$$ expensive\nmore"), "..")
+}
+
+test "layouts that once stopped the app" {
+    provide { ui.WindowHost, Native } {
+        // The view starts below what is left.
+        let e = Ed.of("a\nb\nc\nd")
+        e.top = 3
+        e.select_all()
+        e.erase(.Left)
+        e.reveal()
+        assert e.top == 0
+        // A table row that is only a pipe.
+        let t = Ed.of("x\n\n|a|b|\n|-|-|\n|\n\ny")
+        t.doc.sels = [Sel.at(pos(6, 0))]
+        for _ in 0..6 { t.go(.Up, false) }
+        assert t.head().line == 0
+        // Style Check next to letters that are not ASCII.
+        let s = Ed.of("the café was built, “really” é")
+        s.look.check = true
+        s.reveal()
+        // Numbering an item that an edit turned into front matter.
+        assert fence_lang("é") == ""
+    }
+    check(typed_in("“|word|”", |mut e| e.toggle("**")), "“**word**”")
+}
+
+test "find matches whole characters" {
+    let d = Doc.from_text("e e\u{301} E 👩‍👩‍👧 👩")
+    assert find_all(d, "e", false).len() == 2
+    assert find_all(d, "👩", true).len() == 1
+}
+
+/// Where `text` ends when it starts at `a`.
+priv fn end_of(a: Pos, text: str) -> Pos {
+    let line = a.line
+    let col = a.col
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            line += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    pos(line, col)
+}

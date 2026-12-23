@@ -1,0 +1,364 @@
+/// Times the app without a window: `--bench WORK_FILE_OR_FOLDER WIDTH HEIGHT SCENARIO...`.
+/// Every step is one message plus the frame it causes, through the same runner the window uses.
+/// Prints one JSON line per scenario. Times are microseconds; `cpu` is the main thread's own
+/// time, `wall` also holds the wait for the GPU that only headless frames have.
+namespace writer
+
+pub extern service Meter {
+    fn cpu_ns() -> u64 = "wr_cpu_ns"
+    fn footprint() -> u64 = "wr_footprint"
+}
+
+/// One sample per step.
+pub struct Series {
+    pub name: str
+    pub cpu: Vec<u64> = []
+    pub update: Vec<u64> = []
+    pub wall: Vec<u64> = []
+    pub allocs: Vec<u64> = []
+    pub bytes: Vec<u64> = []
+}
+
+pub struct Rig {
+    pub r: ui.app.Runner<ui.app.Main, Msg>
+    pub a: App
+    pub only: Vec<str> = []
+}
+
+priv fn pct(v: Vec<u64>, p: u64) -> u64 { if v.is_empty() { 0 } else { v[std.num.min(v.len() * p / 100, v.len() - 1)] } }
+
+priv fn us(ns: u64) -> str {
+    let f = ns % 1000 / 100
+    "${ns / 1000}.$f"
+}
+
+priv fn Series.print(mut s: Series) needs { std.sys.Stdio, Meter } {
+    s.cpu.sort()
+    s.update.sort()
+    s.wall.sort()
+    s.allocs.sort()
+    s.bytes.sort()
+    let mb = Meter.footprint() / 1048576
+    let o: str = "{\"name\":\"${s.name}\",\"n\":${s.cpu.len()}"
+    o.push(",\"p50\":${us(pct(s.cpu, 50))},\"p95\":${us(pct(s.cpu, 95))},\"p99\":${us(pct(s.cpu, 99))},\"max\":${us(pct(s.cpu, 100))}")
+    o.push(",\"update_p50\":${us(pct(s.update, 50))},\"update_max\":${us(pct(s.update, 100))}")
+    o.push(",\"wall_p50\":${us(pct(s.wall, 50))},\"wall_p99\":${us(pct(s.wall, 99))},\"wall_max\":${us(pct(s.wall, 100))}")
+    o.push(",\"allocs\":${pct(s.allocs, 50)},\"alloc_kb\":${pct(s.bytes, 50) / 1024},\"mb\":$mb}\n")
+    let _ = try std.sys.Stdio.write_out(o)
+}
+
+priv fn Rig.turn(mut g: Rig) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    g.a.focused = true
+    g.a.typing_here = true
+    g.r.wake_now()
+    g.r.next(mut g.a, |a, mut sh| shell(a, -1, mut sh), |_, a, mut v| draw(a, mut v), |mut a, move m, mut cmds| a.update(move m, mut cmds))
+}
+
+/// Sends one message, draws its frame, and notes what both cost.
+priv fn Rig.step(mut g: Rig, move m: Msg, mut s: Series) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native, Meter } {
+    let n0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let w0 = std.perf.now_ns()
+    let c0 = Meter.cpu_ns()
+    let _ = g.r.send(mut g.a, ui.app.MAIN, move m, |mut a, move m, mut cmds| a.update(move m, mut cmds))
+    let c1 = Meter.cpu_ns()
+    let _ = g.turn()
+    let c2 = Meter.cpu_ns()
+    s.wall.push(std.perf.now_ns() - w0)
+    s.cpu.push(c2 - c0)
+    s.update.push(c1 - c0)
+    s.allocs.push(std.perf.heap_allocs() - n0)
+    s.bytes.push(std.perf.heap_bytes() - b0)
+}
+
+/// Runs steps nobody times, so one scenario does not pay for the last.
+priv fn Rig.quiet(mut g: Rig, move m: Msg) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native, Meter } {
+    let s = Series { name: "" }
+    g.step(move m, mut s)
+    for _ in 0..3 { let _ = g.turn() }
+}
+
+priv fn Rig.wants(g: Rig, name: str) -> bool {
+    if g.only.is_empty() { return true }
+    for o in g.only { if name.starts_with(o) { return true } }
+    false
+}
+
+priv fn key(k: ui.KeyIn) -> Msg { .Key { key: k, mods: ui.Mods {} } }
+
+/// The first line at or after `from` that starts like prose.
+priv fn prose_line(d: Doc, from: u64) -> u64 {
+    for i in from..d.lines.len() {
+        let l: view Line = d.lines[i]
+        if l.state == 0 && l.text.len() > 80 && classify(0, l.text).kind == .Para { return i }
+    }
+    from
+}
+
+const WORDS: str = "the quick brown fox jumps over a lazy dog and then writes about it, "
+
+pub fn bench(args: Vec<str>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native, Meter, std.sys.Stdio } {
+    let g = Rig { r: ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x), a: App {} }
+    g.r.set_fonts(all_fonts())
+    for i in 4..args.len() { g.only.push(args[i].clone()) }
+    let path = args[1].clone()
+    let folder = Native.is_dir(path) == 1
+    // Opening: the time from the path to a finished first frame.
+    let open = Series { name: "open" }
+    g.a.load(if folder { [path.clone()] } else { [] })
+    g.a.w = (std.num.parse_u64(args[2]) ?? 1100).to_f32()
+    g.a.h = (std.num.parse_u64(args[3]) ?? 760).to_f32()
+    let _ = g.turn()
+    let h = g.r.window_handle(ui.app.MAIN)
+    g.quiet(.Start(h))
+    for _ in 0..40 { let _ = g.turn() }
+    if folder {
+        bench_folder(mut g)
+        g.r.close()
+        return
+    }
+    let n0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let w0 = std.perf.now_ns()
+    let c0 = Meter.cpu_ns()
+    g.a.open_any(path)
+    let c1 = Meter.cpu_ns()
+    let _ = g.r.send(mut g.a, ui.app.MAIN, .Hover, |mut a, move m, mut cmds| a.update(move m, mut cmds))
+    let _ = g.turn()
+    open.wall.push(std.perf.now_ns() - w0)
+    open.cpu.push(Meter.cpu_ns() - c0)
+    open.update.push(c1 - c0)
+    open.allocs.push(std.perf.heap_allocs() - n0)
+    open.bytes.push(std.perf.heap_bytes() - b0)
+    open.print()
+    for _ in 0..10 { let _ = g.turn() }
+    bench_file(mut g)
+    g.r.close()
+}
+
+priv fn bench_file(mut g: Rig) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native, Meter, std.sys.Stdio } {
+    let lines = g.a.notes[g.a.cur].ed.doc.lines.len()
+    for part in 0..3 {
+        let name: str = if part == 0 { "start" } else if part == 1 { "middle" } else { "end" }
+        let at = prose_line(g.a.notes[g.a.cur].ed.doc, if part == 0 { 0 } else if part == 1 { lines / 2 } else { lines - std.num.min(lines, 40) })
+        if g.wants("type") {
+            g.quiet(.Jump(at))
+            let s = Series { name: "type-$name" }
+            for i in 0..240 {
+                let k = i % WORDS.len()
+                let c: view str = WORDS[k..k + 1]
+                g.step(.Text(c.to_owned()), mut s)
+            }
+            s.print()
+            let e = Series { name: "erase-$name" }
+            for _ in 0..240 { g.step(key(.Backspace), mut e) }
+            e.print()
+        }
+        if g.wants("enter") {
+            g.quiet(.Jump(at))
+            let s = Series { name: "enter-$name" }
+            for _ in 0..60 { g.step(key(.Enter), mut s) }
+            s.print()
+            let e = Series { name: "join-$name" }
+            for _ in 0..60 { g.step(key(.Backspace), mut e) }
+            e.print()
+        }
+        if g.wants("hold") {
+            g.quiet(.Jump(at))
+            let s = Series { name: "hold-right-$name" }
+            for _ in 0..300 { g.step(key(.Right), mut s) }
+            s.print()
+            let d = Series { name: "hold-down-$name" }
+            for _ in 0..300 { g.step(key(.Down), mut d) }
+            d.print()
+        }
+    }
+    if g.wants("wheel") {
+        g.quiet(.Jump(0))
+        let s = Series { name: "wheel-smooth" }
+        for _ in 0..500 { g.step(.Wheel(38.0), mut s) }
+        s.print()
+        let f = Series { name: "wheel-fast" }
+        for _ in 0..500 { g.step(.Wheel(1500.0), mut f) }
+        f.print()
+        let b = Series { name: "wheel-back" }
+        for _ in 0..300 { g.step(.Wheel(0.0 - 1500.0), mut b) }
+        b.print()
+    }
+    if g.wants("page") {
+        g.quiet(.Jump(0))
+        let s = Series { name: "page-down" }
+        for _ in 0..300 { g.step(key(.PageDown), mut s) }
+        s.print()
+    }
+    if g.wants("jump") {
+        let s = Series { name: "jump" }
+        for i in 0..120 { g.step(.Jump(i * 7919 % lines), mut s) }
+        s.print()
+    }
+    if g.wants("select") {
+        g.quiet(.Jump(prose_line(g.a.notes[g.a.cur].ed.doc, lines / 2)))
+        let d = Series { name: "select-down" }
+        for _ in 0..200 { g.step(.Key { key: .Down, mods: ui.Mods { shift: true } }, mut d) }
+        d.print()
+        let s = Series { name: "select-all" }
+        for i in 0..20 { g.step(.Run("all"), mut s) }
+        s.print()
+        let w = Series { name: "select-all-wheel" }
+        for _ in 0..60 { g.step(.Wheel(38.0), mut w) }
+        w.print()
+        let c = Series { name: "copy-all" }
+        for _ in 0..10 { g.step(.Run("copy"), mut c) }
+        c.print()
+        g.quiet(.Run("escape"))
+    }
+    if g.wants("find") {
+        g.quiet(.Jump(0))
+        g.quiet(.Run("find"))
+        let s = Series { name: "find-query" }
+        for c in ["t", "h", "e"] {
+            let n = g.a.find.q.value.len()
+            g.step(.FindField(ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: n, caret: n }, text: c.clone() }), mut s)
+        }
+        s.print()
+        let x = Series { name: "find-next" }
+        for _ in 0..100 { g.step(.Run("next"), mut x) }
+        x.print()
+        let w = Series { name: "find-wheel" }
+        for _ in 0..100 { g.step(.Wheel(200.0), mut w) }
+        w.print()
+        let t = Series { name: "find-type" }
+        for i in 0..60 { g.step(.Text(if i % 6 == 5 { " " } else { "e" }), mut t) }
+        t.print()
+        g.quiet(.Run("escape"))
+        for _ in 0..60 { g.quiet(key(.Backspace)) }
+    }
+    if g.wants("paste") {
+        let c = g.a.cur
+        g.quiet(.Jump(prose_line(g.a.notes[c].ed.doc, lines / 2)))
+        let big: str = ""
+        for i in 0..20000 { big.push("Line ${i} of a **large** paste with some `code` and a [link](a.md).\n") }
+        let s = Series { name: "paste-1.4mb" }
+        let c0 = Meter.cpu_ns()
+        let w0 = std.perf.now_ns()
+        g.a.notes[c].ed.paste(big)
+        g.a.notes[c].ed.reveal()
+        let _ = g.r.send(mut g.a, ui.app.MAIN, .Hover, |mut a, move m, mut cmds| a.update(move m, mut cmds))
+        let c1 = Meter.cpu_ns()
+        let _ = g.turn()
+        s.cpu.push(Meter.cpu_ns() - c0)
+        s.wall.push(std.perf.now_ns() - w0)
+        s.update.push(c1 - c0)
+        s.print()
+        let u = Series { name: "undo-paste" }
+        let d = Series { name: "redo-paste" }
+        for _ in 0..8 {
+            g.step(.Run("undo"), mut u)
+            g.step(.Run("redo"), mut d)
+        }
+        u.print()
+        d.print()
+        g.quiet(.Run("undo"))
+    }
+    if g.wants("save") {
+        let s = Series { name: "autosave" }
+        g.quiet(.Jump(0))
+        for _ in 0..6 {
+            g.quiet(.Text("x"))
+            let rev = g.a.notes[g.a.cur].ed.doc.rev
+            g.step(.Autosave(rev), mut s)
+        }
+        s.print()
+        for _ in 0..6 { g.quiet(key(.Backspace)) }
+        g.a.save(g.a.cur)
+    }
+    if g.wants("style") {
+        for tag in ["speech", "check", "focus1"] {
+            g.quiet(.Jump(prose_line(g.a.notes[g.a.cur].ed.doc, lines / 2)))
+            g.quiet(.Run(tag.clone()))
+            let s = Series { name: "type-$tag" }
+            for i in 0..120 {
+                let k = i % WORDS.len()
+                let c: view str = WORDS[k..k + 1]
+                g.step(.Text(c.to_owned()), mut s)
+            }
+            s.print()
+            let w = Series { name: "wheel-$tag" }
+            for _ in 0..200 { g.step(.Wheel(200.0), mut w) }
+            w.print()
+            g.quiet(.Run(if tag == "focus1" { "focus0" } else { tag.clone() }))
+        }
+    }
+    if g.wants("many") {
+        // Every "the" selected, typed over once, undone, then replaced through the find bar.
+        g.quiet(.Jump(0))
+        g.quiet(.Down { x: g.a.column().1 + 4.0, y: 200.0, clicks: 1, mods: ui.Mods {} })
+        g.quiet(.Up)
+        g.a.notes[g.a.cur].ed.doc.sels = [Sel { anchor: pos(0, 0), head: pos(0, 0) }]
+        g.a.find.q.set("the")
+        g.quiet(.Run("find"))
+        g.a.find.with.set("thy")
+        let s = Series { name: "replace-all" }
+        g.step(.Run("replaceall"), mut s)
+        s.print()
+        let u = Series { name: "undo-replace-all" }
+        g.step(.Run("undo"), mut u)
+        u.print()
+        g.quiet(.Run("escape"))
+        g.quiet(.Jump(0))
+    }
+    if g.wants("reload") {
+        let s = Series { name: "reload" }
+        for _ in 0..20 { g.step(.Run("reload"), mut s) }
+        s.print()
+    }
+    if g.wants("idle") {
+        let s = Series { name: "blink" }
+        for _ in 0..60 { g.step(.Blink, mut s) }
+        s.print()
+        let q = Series { name: "still" }
+        for _ in 0..60 {
+            let c0 = Meter.cpu_ns()
+            let _ = g.turn()
+            q.cpu.push(Meter.cpu_ns() - c0)
+        }
+        q.print()
+    }
+}
+
+priv fn bench_folder(mut g: Rig) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native, Meter, std.sys.Stdio } {
+    let s = Series { name: "index" }
+    for _ in 0..8 {
+        g.a.tree.indexed = false
+        g.step(.Run("palette"), mut s)
+        g.quiet(.Run("escape"))
+    }
+    s.print()
+    let q = Series { name: "fuzzy-key" }
+    for _ in 0..6 {
+        g.quiet(.Run("palette"))
+        for c in ["n", "o", "t", "e", " ", "1", "2"] {
+            let n = g.a.palette.field.value.len()
+            g.step(.PalField(ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: n, caret: n }, text: c.clone() }), mut q)
+        }
+        g.quiet(.Run("escape"))
+    }
+    q.print()
+    let o = Series { name: "open-note" }
+    for i in 0..20 {
+        let p: str = "${g.a.tree.root}/${g.a.tree.index[i * 37 % g.a.tree.index.len()]}"
+        g.a.palette = Palette { open: true, mode: .Files, items: [Item { label: "x", tag: p }] }
+        g.step(.PalPick(0), mut o)
+    }
+    o.print()
+    let t = Series { name: "tree-toggle" }
+    for i in 0..20 { g.step(.Row(i % 2), mut t) }
+    t.print()
+    let r = Series { name: "tree-refresh" }
+    for i in 0..10 {
+        let c0 = Meter.cpu_ns()
+        g.a.tree.refresh()
+        r.cpu.push(Meter.cpu_ns() - c0)
+    }
+    r.print()
+}

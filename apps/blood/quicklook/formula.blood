@@ -1,0 +1,126 @@
+/// TeX formulas as MathML, which WebKit draws without scripts or fonts of ours.
+namespace preview
+
+pub fn formula(src: str, wide: bool, mut out: str) {
+    let r = try math.tex.parse(src.trim())
+    let .Some(doc) = r.ok() else {
+        out.push("<code>")
+        escape(src, mut out)
+        out.push("</code>")
+        return
+    }
+    out.push(if wide { "<math display=block>" } else { "<math>" })
+    put(doc, doc.root, mut out)
+    out.push("</math>")
+}
+
+priv fn put_char(c: u32, mut out: str) {
+    out.push("&#")
+    out.push_u64(c.to_u64())
+    out.push(";")
+}
+
+priv fn wrap(doc: math.tex.MathDoc, name: str, ids: [math.tex.NodeId], mut out: str) {
+    out.push("<")
+    out.push(name)
+    out.push(">")
+    for id in ids { put(doc, id, mut out) }
+    out.push("</")
+    out.push(name)
+    out.push(">")
+}
+
+priv fn row(doc: math.tex.MathDoc, r: math.tex.NodeRange, mut out: str) {
+    out.push("<mrow>")
+    for k in r.start.to_u64()..(r.start + r.len).to_u64() { put(doc, doc.children[k], mut out) }
+    out.push("</mrow>")
+}
+
+priv fn fence(c: u32, mut out: str) {
+    if c == 0 || c == 46 { return }
+    out.push("<mo stretchy=true>")
+    put_char(c, mut out)
+    out.push("</mo>")
+}
+
+priv fn put(doc: math.tex.MathDoc, id: math.tex.NodeId, mut out: str) {
+    match doc.nodes[id.raw.to_u64()] {
+        .Empty => out.push("<mrow></mrow>")
+        .Glyph { codepoint, kind, is_big_op, limits: _ } => {
+            let digit = codepoint >= 48 && codepoint <= 57
+            let name = if digit { "mn" } else if kind == .Ord && !is_big_op { "mi" } else { "mo" }
+            out.push("<")
+            out.push(name)
+            if kind == .Open || kind == .Close { out.push(" stretchy=false") }
+            out.push(">")
+            put_char(codepoint, mut out)
+            out.push("</")
+            out.push(name)
+            out.push(">")
+        }
+        .Space { mu } => {
+            out.push("<mspace width=\"")
+            out.push("${mu.to_f64() / 18.0}")
+            out.push("em\"></mspace>")
+        }
+        .Row { items } => row(doc, items, mut out)
+        .Group { items, kind: _ } => row(doc, items, mut out)
+        .TextRun { span } => {
+            out.push("<mtext>")
+            let s: view str = doc.text[span.start.to_u64()..(span.start + span.len).to_u64()]
+            escape(s, mut out)
+            out.push("</mtext>")
+        }
+        .SetStyle { style: _ } => {}
+        .Scripts { base, sub, sup, limits } => {
+            let big = false
+            if doc.nodes[base.raw.to_u64()] is .Glyph { codepoint: _, kind: _, is_big_op, limits: l } {
+                // Integrals keep their limits at the side.
+                big = is_big_op && l != .NoLimits
+            }
+            let under = (big && limits != .NoLimits) || limits == .Limits
+            let has_sub = sub is .Some(_)
+            let has_sup = sup is .Some(_)
+            let ids: Vec<math.tex.NodeId> = [base]
+            if sub is .Some(s) { ids.push(s) }
+            if sup is .Some(s) { ids.push(s) }
+            let name = if has_sub && has_sup { if under { "munderover" } else { "msubsup" } } else if has_sub { if under { "munder" } else { "msub" } } else if under { "mover" } else { "msup" }
+            wrap(doc, name, ids.view_of(), mut out)
+        }
+        .Frac { num, den } => wrap(doc, "mfrac", [num, den], mut out)
+        .Sqrt { degree, body } => {
+            if degree is .Some(d) { wrap(doc, "mroot", [body, d], mut out) } else { wrap(doc, "msqrt", [body], mut out) }
+        }
+        .Delimited { left, right, body } => {
+            out.push("<mrow>")
+            fence(left, mut out)
+            put(doc, body, mut out)
+            fence(right, mut out)
+            out.push("</mrow>")
+        }
+        .Accent { kind, body } => {
+            out.push("<mover accent=true>")
+            put(doc, body, mut out)
+            out.push(match kind { .Hat => "<mo>^</mo>", .Bar => "<mo>&#175;</mo>", .Vec => "<mo>&#8594;</mo>", .Tilde => "<mo>~</mo>" })
+            out.push("</mover>")
+        }
+        .Matrix { kind, rows, cols, cells } => {
+            let (l, r): (u32, u32) = match kind { .Paren => (40, 41), .Bracket => (91, 93), .Cases => (123, 0), _ => (0, 0) }
+            out.push("<mrow>")
+            fence(l, mut out)
+            out.push(if kind == .Cases || kind == .Aligned { "<mtable class=left>" } else { "<mtable>" })
+            for y in 0..rows.to_u64() {
+                out.push("<mtr>")
+                for x in 0..cols.to_u64() {
+                    out.push("<mtd>")
+                    put(doc, doc.children[cells.start.to_u64() + y * cols.to_u64() + x], mut out)
+                    out.push("</mtd>")
+                }
+                out.push("</mtr>")
+            }
+            out.push("</mtable>")
+            fence(r, mut out)
+            out.push("</mrow>")
+        }
+    }
+}

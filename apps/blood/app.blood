@@ -1,0 +1,1576 @@
+/// Everything the window shows, and what each message does to it.
+namespace writer
+
+pub enum Msg {
+    Start(u64)
+    Win { w: f32, h: f32, focused: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text(str)
+    Compose(str)
+    Down { x: f32, y: f32, clicks: u32, mods: ui.Mods }
+    Drag { x: f32, y: f32 }
+    Up
+    /// A press of another button than the first.
+    Aim { x: f32, y: f32 }
+    /// The pointer came over something else.
+    Over(Over)
+    /// Time to take back what `App.tell` said.
+    Unsay
+    CompPick(u64)
+    CompWheel(f32)
+    Wheel(f32)
+    /// A scroll that is more sideways than not.
+    Slide { x: f32, y: f32, dx: f32, dy: f32 }
+    Rail(bool)
+    RailTo(u64)
+    RailWheel(f32)
+    SideWheel(f32)
+    Fade
+    Hover
+    Focused(bool)
+    Row(u64)
+    /// A row above the tree.
+    Lead(u64)
+    /// A press on a tree row that may become a drag: row, phase, place.
+    Carry { row: u64, phase: u64, x: f32, y: f32 }
+    CarryTick
+    Grab(u8)
+    /// The pointer is over a tab.
+    TabOver(u64)
+    Tab(u64)
+    CloseTab(u64)
+    Run(str)
+    Jump(u64)
+    PalField(ui.FieldChange)
+    PalMove(i64)
+    PalPick(u64)
+    PalWheel(f32)
+    FindField(ui.FieldChange)
+    WithField(ui.FieldChange)
+    Native
+    Blink
+    DragTick
+    Autosave(u64)
+    Ime
+    SideDrag(f32)
+    PrefsWheel(f32)
+    Quit
+}
+
+pub struct Note {
+    /// Empty until the note has a file.
+    pub path: str = ""
+    pub ed: Ed = Ed {}
+    pub mtime: i64 = 0
+    /// The file changed elsewhere while this copy had unsaved edits.
+    pub conflict: bool = false
+    /// Tells notes apart even without a path.
+    pub key: u64 = 0
+    /// The file itself, to follow it when it is renamed or moved elsewhere.
+    pub file: str = ""
+    /// Why the last save failed, or 0.
+    pub failed: i64 = 0
+    /// When the oldest unsaved edit was made, or 0.
+    pub since: u64 = 0
+    /// Where text that could not be saved was put instead.
+    pub draft: str = ""
+    /// A new note whose file still gets its name from the text, and the folder it goes to.
+    pub auto: bool = false
+    pub dir: str = ""
+    /// The title in the text, as of `title_rev`.
+    pub title: str = ""
+    pub title_rev: u64 = std.u64.MAX
+}
+
+@derive(Copy, Eq)
+pub enum PalMode { Files, Commands, Outline, Rename, Folder }
+
+pub struct Item { pub label: str, pub detail: str = "", pub tag: str }
+
+pub struct Palette {
+    pub open: bool = false
+    pub mode: PalMode = .Files
+    pub field: ui.TextField = ui.TextField {}
+    pub items: Vec<Item> = []
+    pub sel: u64 = 0
+    pub first: u64 = 0
+    pub path: str = ""
+    pub wheel: f32 = 0.0
+}
+
+pub struct Find {
+    /// The Replace field shows.
+    pub more: bool = false
+    pub open: bool = false
+    pub q: ui.TextField = ui.TextField {}
+    pub with: ui.TextField = ui.TextField {}
+    pub hits: Vec<Pos> = []
+    pub rev: u64 = std.u64.MAX
+    pub of: str = ""
+    /// The document the hits are in, and its line count then.
+    pub born: u64 = 0
+    pub lines: u64 = 0
+}
+
+pub struct App {
+    pub host: u64 = 0
+    pub w: f32 = 1100.0
+    pub h: f32 = 760.0
+    pub focused: bool = true
+    pub cfg: Config = Config {}
+    pub pal: Pal = Pal {}
+    pub support: str = ""
+    pub notes: Vec<Note> = []
+    pub cur: u64 = 0
+    pub tree: Tree = Tree {}
+    pub palette: Palette = Palette {}
+    pub find: Find = Find {}
+    pub comp: Complete = Complete {}
+    pub heads: Heads = Heads {}
+    /// One past the first line of the code block copied last, while the pointer is over it.
+    pub copied: u64 = 0
+    pub settings: bool = false
+    pub now: u64 = 0
+    pub epoch: u32 = 1
+    pub caret_on: bool = true
+    pub caret_ink: f32 = 1.0
+    /// Device pixels per point.
+    pub scale: f32 = 2.0
+    /// Surfaces are opaque, as the system is set.
+    pub solid: bool = false
+    /// When the sidebar last moved.
+    pub shut: u64 = 0
+    pub blinks: u64 = 0
+    pub blink_at: u64 = 0
+    pub dragging: bool = false
+    pub drag_x: f32 = 0.0
+    pub drag_y: f32 = 0.0
+    /// What letting go of the mouse does, and where it was pressed.
+    pub tap: Tap = .None
+    pub press_x: f32 = 0.0
+    pub press_y: f32 = 0.0
+    pub press_at: Pos = Pos {}
+    pub over: Over = Over {}
+    /// A short message over the page, and when it came.
+    pub said: str = ""
+    pub said_at: u64 = 0
+    /// The editor has the keyboard.
+    pub typing_here: bool = true
+    /// The page has had the keyboard at least once.
+    pub grabbed: bool = false
+    /// Chrome is faded out until the pointer moves.
+    pub quiet: bool = false
+    /// How far the preferences are scrolled.
+    pub prefs_y: f32 = 0.0
+    /// While a pick from a context menu runs: the path it was opened on, and the note of the tab.
+    pub menu_path: str = ""
+    pub menu_tab: u64 = 0
+    pub memory: Memory = Memory {}
+    pub shelf: Shelf = Shelf {}
+    /// Pictures of closed notes, let go in `fit`.
+    pub spent: Vec<ui.ImageId> = []
+    pub back: Vec<str> = []
+    pub fwd: Vec<str> = []
+    pub ready: bool = false
+    pub has_duo: bool = false
+    /// There is a real window, so glass can show what is behind it.
+    pub live: bool = false
+    /// Strength of the scroll thumb, and when it starts to fade.
+    pub scroll_ink: f32 = 0.0
+    pub scroll_until: u64 = 0
+    pub keys: u64 = 0
+    /// The caret was reported to input methods.
+    pub ime: bool = false
+    /// The last copy took whole lines from carets, and this is its text.
+    pub whole: str = ""
+}
+
+pub const BAR_H: f32 = 56.0
+pub const ROW_H: f32 = 33.0
+/// Space under the last sidebar row, where the folder's name is.
+pub const INSET: f32 = 56.0
+/// Dragging this close to the top or bottom scrolls.
+pub const DRAG_EDGE: f32 = 28.0
+/// Top of the first sidebar row.
+pub const SIDE_TOP: f32 = 120.0
+
+pub fn App.side(a: App) -> f32 { if a.cfg.sidebar { a.cfg.side_w } else { 0.0 } }
+pub fn App.ed_w(a: App) -> f32 { std.num.max(a.w - a.side(), 200.0) }
+pub fn App.ed_h(a: App) -> f32 { std.num.max(a.h, 80.0) }
+
+/// Width of the text column and its left edge in the editor.
+pub fn App.column(a: App) -> (f32, f32) {
+    let room = a.ed_w()
+    let side = std.num.clamp(room * 0.08, 24.0, 144.0)
+    let w = round_px(std.num.max(std.num.min(a.cfg.measure * a.cfg.size, room - side * 2.0), 120.0))
+    (w, ((room - w) / 2.0).to_u32().to_f32())
+}
+
+pub fn faces_of(font: u64) -> Faces {
+    match font {
+        1 => Faces { regular: 20, bold: 21, italic: 22, bold_italic: 23, mono: 24 }
+        2 => Faces { regular: 24, bold: 25, italic: 26, bold_italic: 27, mono: 24 }
+        3 => Faces { regular: 28, bold: 29, italic: 30, bold_italic: 31, mono: 24 }
+        _ => Faces { regular: 0, bold: 2, italic: 18, bold_italic: 19, mono: 24 }
+    }
+}
+
+/// Registers every face the layouts use. A missing family falls back to the system font.
+pub fn all_fonts() -> ui.app.FontSet {
+    let f = ui.app.FontSet.new()
+    f.add(18, "/System/Library/Fonts/SFNSItalic.ttf#.SFNS-RegularItalic")
+    f.add(19, "/System/Library/Fonts/SFNSItalic.ttf#.SFNS-SemiboldItalic")
+    f.add(20, "/System/Library/Fonts/NewYork.ttf#.NewYork-Regular")
+    f.add(21, "/System/Library/Fonts/NewYork.ttf#.NewYork-Bold")
+    f.add(22, "/System/Library/Fonts/NewYorkItalic.ttf#.NewYork-RegularItalic")
+    f.add(23, "/System/Library/Fonts/NewYorkItalic.ttf#.NewYork-BoldItalic")
+    f.add(24, "/System/Library/Fonts/SFNSMono.ttf#.SFNSMono-Regular")
+    f.add(25, "/System/Library/Fonts/SFNSMono.ttf#.SFNSMono-Bold")
+    f.add(26, "/System/Library/Fonts/SFNSMonoItalic.ttf#.SFNSMono-RegularItalic")
+    f.add(27, "/System/Library/Fonts/SFNSMonoItalic.ttf#.SFNSMono-BoldItalic")
+    f.add(28, "iA Writer Duo S")
+    f.add(29, "iA Writer Duo S", 3)
+    f.add(30, "iAWriterDuoS-Italic")
+    f.add(31, "iAWriterDuoS-BoldItalic")
+    f
+}
+
+/// Applies settings and window size to the open note.
+pub fn App.fit(mut a: App) needs { ui.WindowHost, Native } {
+    if a.host == 0 || a.notes.is_empty() { return }
+    for id in a.spent { let _ = ui.WindowHost.release_image(a.host, id.raw.to_u64()) }
+    a.spent.clear()
+    let (w, _) = a.column()
+    let c = a.cur
+    let dir = if a.notes[c].path.is_empty() { a.tree.root.clone() } else { dir_name(a.notes[c].path) }
+    let old = a.notes[c].ed.look
+    let lk = Look {
+        faces: faces_of(a.cfg.font), size: a.cfg.size, lead: 1.875, width: w, host: a.host
+        epoch: old.epoch, speech: a.cfg.speech, check: a.cfg.check
+    }
+    let same = lk.faces == old.faces && lk.size == old.size && lk.width == old.width && lk.host == old.host && lk.speech == old.speech && lk.check == old.check
+    if !same { lk.epoch = old.epoch + 1 }
+    a.notes[c].ed.look = lk
+    a.notes[c].ed.view_h = a.ed_h()
+    a.notes[c].ed.focus = a.cfg.focus
+    a.notes[c].ed.typewriter = a.cfg.typewriter
+    a.notes[c].ed.now_ns = a.now
+    a.notes[c].ed.kit.dir = dir
+    a.notes[c].ed.kit.arts.theme(a.pal, a.host)
+    a.notes[c].ed.settle()
+}
+
+pub fn App.theme(mut a: App) needs { ui.WindowHost, Native } {
+    let dark = match a.cfg.mode { .Dark => true, .Light => false, .System => Native.is_dark() == 1 }
+    a.pal = Pal.of(dark, a.cfg.blue)
+    a.solid = Native.is_solid() == 1
+    if a.host != 0 { let _ = ui.WindowHost.set_theme(a.host, if dark { 0 } else { 1 }) }
+}
+
+// ---- Files
+
+priv fn out_str(buf: Vec<u8>, n: u64) -> str { std.text.from_utf8_lossy(buf[0..n]) }
+
+/// Reads settings and the last session, then opens the paths given on the command line.
+pub fn App.load(mut a: App, paths: Vec<str>) needs { std.sys.Fs, Native, ui.WindowHost } {
+    let buf: Vec<u8> = std.Vec.filled(4096, 0)
+    let n = Native.support_dir(mut buf)
+    a.support = out_str(buf, n)
+    a.cfg = Config.parse(std.sys.Fs.read_text("${a.support}/settings") ?? "")
+    a.theme()
+    a.memory.saved = std.sys.Fs.read_text("${a.support}/places") ?? ""
+    a.memory.places = places_in(a.memory.saved)
+    a.tree.sort = a.cfg.sort
+    a.tree.mixed = a.cfg.mixed
+    a.tree.titled = a.cfg.titles
+    let named = false
+    for p in paths { if p.starts_with("/") { named = true } }
+    if named {
+        a.cfg.tabs = []
+        for p in paths { if p.starts_with("/") { a.open_any(p) } }
+    }
+    if a.tree.root.is_empty() && !a.cfg.root.is_empty() && Native.is_dir(a.cfg.root) == 1 {
+        let r = a.cfg.root.clone()
+        a.set_root(r)
+    }
+    if !named {
+        let tabs = a.cfg.tabs.clone()
+        let cur = a.cfg.cur
+        for t in tabs { if std.sys.Fs.exists(t) ?? false { a.open_note(t, true) } }
+        if cur < a.notes.len() { a.cur = cur }
+    }
+    if a.notes.is_empty() { a.fresh("", "") }
+}
+
+pub fn App.set_root(mut a: App, root: str) needs { std.sys.Fs, Native } {
+    a.tree.open(root)
+    if root != a.cfg.root {
+        a.cfg.count = 0
+        a.cfg.latest = []
+    }
+    a.shelf.stale = true
+    a.cfg.root = root.clone()
+    let recent: Vec<str> = [root.clone()]
+    for r in a.cfg.recent { if r != root && recent.len() < 8 { recent.push(r.clone()) } }
+    a.cfg.recent = move recent
+    let _ = Native.watch(root)
+    let _ = Native.scan(root)
+}
+
+/// Opens a file as a note, or a folder as the workspace.
+pub fn App.open_any(mut a: App, path: str) needs { std.sys.Fs, Native, ui.WindowHost } {
+    if Native.is_dir(path) == 1 {
+        a.set_root(path)
+        return
+    }
+    a.open_note(path, true)
+}
+
+/// What names the file at `path` for as long as it exists.
+fn file_of(path: str) -> str needs { Native } {
+    let buf: Vec<u8> = std.Vec.filled(128, 0)
+    let n = Native.file_id(path, mut buf)
+    out_str(buf, n)
+}
+
+pub fn App.is_dirty(a: App, i: u64) -> bool { a.notes[i].ed.doc.rev != a.notes[i].ed.doc.saved_rev }
+
+/// Tells the user about a file problem. `err` is an error number or 0.
+fn App.warn(a: App, what: str, err: i64) needs { Native } { if a.live { let _ = Native.alert(what, err) } }
+
+priv fn App.name(a: App, i: u64) -> str { if !a.notes[i].path.is_empty() { title_of(a.notes[i].path) } else if a.notes[i].auto { a.stem(i) } else { "Untitled" } }
+
+/// Shows a note, in a new tab when `tab` is set or the current one could not be saved.
+pub fn App.open_note(mut a: App, path: str, tab: bool) needs { std.sys.Fs, Native } {
+    a.settings = false
+    // The time is read first: a change during the read then shows up as one.
+    let mtime = Native.mtime_ns(path)
+    let file = file_of(path)
+    for i in 0..a.notes.len() {
+        if a.notes[i].path == path || (!file.is_empty() && a.notes[i].file == file) {
+            a.cur = i
+            a.tree.reveal(a.notes[i].path)
+            return
+        }
+    }
+    let kept = a.unpark(path, file, mtime)
+    let text: str = ""
+    if mtime != 0 && kept is .None {
+        let raw = try std.sys.Fs.read(path)
+        if raw.ok() is .Some(bytes) { text = decode_file(bytes) } else {
+            // Opened as empty, it would be saved as empty.
+            a.warn("“${title_of(path)}” can’t be opened", 0)
+            return
+        }
+    }
+    a.keys += 1
+    let note = Note { path: path.clone(), ed: Ed.of(text), mtime, key: a.keys, file }
+    note.ed.doc.born = a.keys
+    note.ed.doc.sels = [text_start(note.ed.doc)]
+    a.arrive(mut note)
+    if kept is .Some(n) { note = move n }
+    if a.notes.is_empty() {
+        a.notes.push(move note)
+        a.cur = 0
+        a.tree.reveal(path)
+        return
+    }
+    let c = a.cur
+    let empty = a.untouched(c)
+    if !empty && (tab || !a.save(c)) {
+        a.notes.push(move note)
+        a.cur = a.notes.len() - 1
+    } else {
+        a.settle_name(c)
+        if !a.notes[c].path.is_empty() { a.back.push(a.notes[c].path.clone()) }
+        a.fwd = []
+        a.remember(c)
+        a.retire(c)
+        let old = std.mem.replace(mut a.notes[c], move note)
+        a.park(move old)
+    }
+    a.tree.reveal(path)
+}
+
+/// A caret before the first line of text, past the front matter.
+fn text_start(d: Doc) -> Sel {
+    if d.lines[0].text == "---" {
+        let i: u64 = 1
+        while i < std.num.min(d.lines.len(), 200) {
+            if d.lines[i].text == "---" || d.lines[i].text == "..." {
+                i += 1
+                while i + 1 < d.lines.len() && d.lines[i].text.is_empty() { i += 1 }
+                if i < d.lines.len() { return Sel { anchor: pos(i, 0), head: pos(i, 0) } }
+            }
+            i += 1
+        }
+    }
+    Sel { anchor: pos(0, 0), head: pos(0, 0) }
+}
+
+/// Gives up the pictures of note `i`, which is about to go.
+priv fn App.retire(mut a: App, i: u64) {
+    for p in a.notes[i].ed.kit.pics { if p.w > 0.0 { a.spent.push(p.id) } }
+    for x in a.notes[i].ed.kit.arts.all { if x.w > 0.0 { a.spent.push(x.id) } }
+}
+
+pub fn App.blank(mut a: App) {
+    // Back leads from here to the note one was on.
+    if a.cur < a.notes.len() && !a.notes[a.cur].path.is_empty() {
+        a.back.push(a.notes[a.cur].path.clone())
+        a.fwd = []
+    }
+    a.find.open = false
+    a.keys += 1
+    a.settings = false
+    a.notes.push(Note { ed: Ed.of(""), key: a.keys })
+    a.notes[a.notes.len() - 1].ed.doc.born = a.keys
+    a.cur = a.notes.len() - 1
+}
+
+/// Creates a file in `dir` under a name nothing uses yet. Returns its path and time, or minus the error.
+fn create_in(dir: str, stem: str, data: [u8]) -> (str, i64) needs { std.sys.Fs, Native } {
+    let made = try std.sys.Fs.make_dir_all(dir)
+    let _ = made.ok()
+    let n: u64 = 1
+    loop {
+        let p: str = if n == 1 { "$dir/$stem.md" } else { "$dir/$stem $n.md" }
+        let at = Native.save(p, data, 1)
+        if at != 0 - EEXIST || n > 9999 { return (p, at) }
+        n += 1
+    }
+}
+
+const EEXIST: i64 = 17
+
+/// A note edited without a break is saved this often.
+const SAVE_EVERY: u64 = 10_000_000_000
+
+/// Writes note `i` if it has unsaved edits. Never overwrites changes made elsewhere. True when the
+/// file holds the note's text.
+pub fn App.save(mut a: App, i: u64) -> bool needs { std.sys.Fs, Native } {
+    if i >= a.notes.len() { return true }
+    if a.notes[i].conflict { return false }
+    let rev = a.notes[i].ed.doc.rev
+    if !a.is_dirty(i) { return true }
+    let data = encode_file(a.notes[i].ed.doc.to_text())
+    let at: i64 = 0
+    if a.notes[i].path.is_empty() {
+        // An untitled note emptied again needs no file.
+        if data.is_empty() || a.untouched(i) { return true }
+        let dir: str = if !a.notes[i].dir.is_empty() { a.notes[i].dir.clone() } else if a.tree.root.is_empty() { a.drafts() } else { a.tree.root.clone() }
+        let (p, t) = create_in(dir, a.name(i), data)
+        at = t
+        if at > 0 { a.notes[i].path = p }
+    } else {
+        a.follow_file(i)
+        let now = Native.mtime_ns(a.notes[i].path)
+        if now != 0 && now != a.notes[i].mtime {
+            if !a.same_on_disk(i, data) {
+                a.notes[i].conflict = true
+                return false
+            }
+            at = now
+        } else {
+            // A file deleted elsewhere is made again, unless something new took its name.
+            at = Native.save(a.notes[i].path, data, if now == 0 { 1 } else { 0 })
+            if at == 0 - EEXIST {
+                a.notes[i].conflict = true
+                return false
+            }
+        }
+    }
+    if at <= 0 {
+        // Undone back to what the file holds, there is nothing to save.
+        if a.same_on_disk(i, data) { at = Native.mtime_ns(a.notes[i].path) } else {
+            let err = 0 - at
+            if a.notes[i].failed != err { a.warn("“${a.name(i)}” can’t be saved", err) }
+            a.notes[i].failed = err
+            return false
+        }
+    }
+    a.notes[i].ed.doc.saved_rev = rev
+    a.notes[i].mtime = at
+    a.notes[i].file = file_of(a.notes[i].path)
+    a.notes[i].failed = 0
+    a.notes[i].since = 0
+    true
+}
+
+fn App.drafts(a: App) -> str { "${a.support}/Drafts" }
+
+priv fn App.same_on_disk(a: App, i: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    if a.notes[i].path.is_empty() { return false }
+    let raw = try std.sys.Fs.read(a.notes[i].path)
+    if raw.ok() is .Some(b) { b.len() == data.len() && b[0..b.len()] == data } else { false }
+}
+
+/// Takes the new path of a file that was renamed or moved elsewhere.
+priv fn App.follow_file(mut a: App, i: u64) needs { Native } {
+    if a.notes[i].file.is_empty() || Native.mtime_ns(a.notes[i].path) != 0 { return }
+    let buf: Vec<u8> = std.Vec.filled(4096, 0)
+    let n = Native.where_is(a.notes[i].file, mut buf)
+    let was = a.notes[i].path.clone()
+    if n > 0 { a.moved(was, out_str(buf, n)) }
+}
+
+/// Puts text that cannot be saved to its own file into a new one. True when no text would be lost.
+priv fn App.rescue(mut a: App, i: u64) -> bool needs { std.sys.Fs, Native } {
+    if !a.is_dirty(i) { return true }
+    let data = encode_file(a.notes[i].ed.doc.to_text())
+    if data.is_empty() || a.untouched(i) { return true }
+    if !a.notes[i].draft.is_empty() { return Native.save(a.notes[i].draft, data, 0) > 0 }
+    let (p, at) = create_in(a.drafts(), a.name(i), data)
+    if at > 0 { a.notes[i].draft = p }
+    at > 0
+}
+
+pub fn App.save_all(mut a: App) needs { std.sys.Fs, Native } {
+    for i in 0..a.notes.len() { let _ = a.save(i) }
+    a.save_session()
+}
+
+priv fn App.save_session(mut a: App) needs { Native } {
+    a.cfg.tabs = []
+    a.cfg.cur = 0
+    for i in 0..a.notes.len() {
+        if i == a.cur { a.cfg.cur = a.cfg.tabs.len() }
+        // The file has one path on each line.
+        for p in [a.notes[i].path.clone(), a.notes[i].draft.clone()] { if !p.is_empty() && !p.contains("\n") { a.cfg.tabs.push(p.clone()) } }
+    }
+    let _ = Native.save("${a.support}/settings", a.cfg.dump(), 0)
+    a.save_places()
+}
+
+/// Saves everything for quitting. Edits that cannot go to their file open next time as a copy. False
+/// when even that failed.
+pub fn App.finish(mut a: App) -> bool needs { std.sys.Fs, Native } {
+    let safe = true
+    for i in 0..a.notes.len() {
+        if !a.save(i) && !a.rescue(i) {
+            safe = false
+            a.cur = i
+        }
+        a.settle_name(i)
+    }
+    a.save_session()
+    safe
+}
+
+/// Takes the file's current text as one edit, so undo brings the old text back.
+pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs, Native } {
+    let path = a.notes[i].path.clone()
+    if path.is_empty() { return }
+    let mtime = Native.mtime_ns(path)
+    let raw = try std.sys.Fs.read(path)
+    if raw.ok() is .Some(bytes) {
+        let text = decode_file(bytes)
+        a.notes[i].ed.doc.become(Doc.from_text(text))
+        a.notes[i].ed.doc.saved_rev = a.notes[i].ed.doc.rev
+        a.notes[i].mtime = mtime
+        a.notes[i].file = file_of(path)
+        a.notes[i].conflict = false
+        a.notes[i].failed = 0
+        a.notes[i].since = 0
+    } else { a.warn("“${a.name(i)}” can’t be opened", 0) }
+}
+
+/// Looks for files that changed, moved or went away since they were read.
+pub fn App.check_disk(mut a: App) needs { std.sys.Fs, Native } {
+    for i in 0..a.notes.len() {
+        if a.notes[i].path.is_empty() || a.notes[i].conflict { continue }
+        a.follow_file(i)
+        let at = Native.mtime_ns(a.notes[i].path)
+        if at == 0 || at == a.notes[i].mtime { continue }
+        let data = encode_file(a.notes[i].ed.doc.to_text())
+        if a.same_on_disk(i, data) {
+            a.notes[i].mtime = at
+            a.notes[i].file = file_of(a.notes[i].path)
+            a.notes[i].ed.doc.saved_rev = a.notes[i].ed.doc.rev
+        }
+        else if a.is_dirty(i) { a.notes[i].conflict = true }
+        else { a.reload(i) }
+    }
+}
+
+/// Closes a tab once its text is safe; a note that cannot be saved is shown instead.
+pub fn App.close_tab(mut a: App, i: u64) needs { std.sys.Fs, Native } {
+    if i >= a.notes.len() { return }
+    a.notes[i].failed = 0
+    if !a.save(i) {
+        a.cur = i
+        return
+    }
+    a.settle_name(i)
+    a.drop_tab(i)
+}
+
+pub fn App.drop_tab(mut a: App, i: u64) {
+    a.remember(i)
+    a.retire(i)
+    if a.notes.try_remove(i) is .Some(n) { a.park(move n) }
+    if a.notes.is_empty() { a.fresh("", "") }
+    if a.cur > i || a.cur >= a.notes.len() { a.cur -= std.num.min(a.cur, 1) }
+}
+
+// ---- Palette
+
+/// Commands offered in the palette: tag, title, shortcut.
+pub const COMMANDS: [(str, str, str); 52] = [
+    ("new", "New Note", "⌘N"), ("newfolder", "New Folder", ""), ("open", "Open…", "⇧⌘O"), ("folder", "Open Folder…", "⌥⌘O"),
+    ("palette", "Go to File…", "⌘P"), ("outline", "Go to Heading…", "⇧⌘J"), ("save", "Save", "⌘S"), ("close", "Close Tab", "⌘W"),
+    ("rename", "Rename…", ""), ("trash", "Move to Trash", ""), ("reveal", "Show in Finder", ""), ("html", "Copy as HTML", "⇧⌘C"),
+    ("sidebar", "Toggle Sidebar", "⌘\\"), ("focus", "Focus Mode", "⌃⌘D"), ("typewriter", "Typewriter Scrolling", "⌃⌘T"),
+    ("speech", "Syntax Highlight", "⌃⌘Y"), ("check", "Style Check", "⌃⌘K"), ("settings", "Settings", "⌘,"), ("theme", "Switch Light and Dark", ""),
+    ("find", "Find and Replace", "⌘F"), ("back", "Back", "⌃⌘←"), ("fwd", "Forward", "⌃⌘→"),
+    ("zoomin", "Zoom In", "⌘+"), ("zoomout", "Zoom Out", "⌘−"), ("zoom0", "Actual Size", "⌘0"),
+    ("bold", "Bold", "⌘B"), ("italic", "Italic", "⌘I"), ("strike", "Strikethrough", "⇧⌘X"), ("code", "Code", "⌘E"), ("link", "Link", "⌘K"),
+    ("h1", "Heading 1", "⌥⌘1"), ("h2", "Heading 2", "⌥⌘2"), ("h3", "Heading 3", "⌥⌘3"), ("h0", "Paragraph", "⌥⌘0"),
+    ("bullet", "Bullet List", "⇧⌘8"), ("number", "Numbered List", "⇧⌘7"), ("task", "Task List", "⇧⌘9"), ("quote", "Quote", "⇧⌘."),
+    ("tab", "New Tab", "⌘T"), ("duplicate", "Duplicate", ""), ("pin", "Pin or Unpin", ""), ("unveil", "Show in Sidebar", ""),
+    ("copypath", "Copy Path", ""), ("copyrel", "Copy Relative Path", ""), ("closeothers", "Close Other Tabs", ""), ("closeall", "Close All Tabs", ""),
+    ("closefolder", "Close Folder", ""), ("titles", "Titles as Names", ""), ("next", "Find Next", "⌘G"), ("prev", "Find Previous", "⇧⌘G"),
+    ("undo", "Undo", "⌘Z"), ("redo", "Redo", "⇧⌘Z")
+]
+
+/// Rows of the palette that show, and how tall they are: files take two lines.
+pub fn App.pal_rows(a: App) -> u64 { if a.palette.mode == .Files { 6 } else { 9 } }
+pub fn App.pal_h(a: App) -> f32 { if a.palette.mode == .Files { 54.0 } else { 36.0 } }
+
+pub fn App.show_palette(mut a: App, mode: PalMode, path: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Native } {
+    if mode == .Files { a.tree.build_index() }
+    let p = Palette { open: true, mode, path: path.clone() }
+    if mode == .Rename {
+        p.field.set(title_of(path))
+        p.field.select_all()
+    }
+    a.palette = move p
+    a.fill_palette()
+    a.settings = false
+    cmds.focus(PAL_FIELD())
+}
+
+/// Focus targets, built the way the view nests them.
+pub fn PAL_FIELD() -> ui.Id { ui.Id.root().child("root").child("over").child("pal").child("q") }
+pub fn FIND_FIELD() -> ui.Id { ui.Id.root().child("root").child("body").child("main").child("page").child("find").child("card").child("line").child("qf").child("q") }
+pub fn ED_NODE() -> ui.Id { ui.Id.root().child("root").child("body").child("main").child("page").child("ed") }
+
+fn App.fill_palette(mut a: App) needs { std.sys.Fs } {
+    let items: Vec<Item> = []
+    let q = a.palette.field.value.trim()
+    let m = fuzzy.Matcher.new(.Smart)
+    match a.palette.mode {
+        .Files => {
+            if q.is_empty() {
+                for n in a.notes { if !n.path.is_empty() { items.push(file_item(a.tree.root, n.path)) } }
+                for i in 0..std.num.min(a.tree.index.len(), 60) {
+                    let full: str = "${a.tree.root}/${a.tree.index[i]}"
+                    let had = false
+                    for n in a.notes { if n.path == full { had = true } }
+                    if !had { items.push(file_item(a.tree.root, full)) }
+                }
+                if a.tree.root.is_empty() { a.offer_places(mut items) }
+            } else if a.tree.root.is_empty() { a.find_places(q, mut items) } else {
+                for r in m.rank_lines(q, a.tree.index.view_of(), 60, .Fuzzy) { items.push(file_item(a.tree.root, "${a.tree.root}/${a.tree.index[r.index]}")) }
+                find_commands(q, mut items)
+            }
+        }
+        .Commands => {
+            let names: Vec<str> = []
+            for c in COMMANDS {
+                names.push(c.1.clone())
+                if q.is_empty() { items.push(Item { label: c.1.clone(), detail: c.2.clone(), tag: c.0.clone() }) }
+            }
+            if !q.is_empty() { for r in m.rank_lines(q, names.view_of(), 60, .Fuzzy) {
+                let c = COMMANDS[r.index]
+                items.push(Item { label: c.1.clone(), detail: c.2.clone(), tag: c.0.clone() })
+            } }
+        }
+        .Outline => {
+            let names: Vec<str> = []
+            let at: Vec<u64> = []
+            for h in headings(a.notes[a.cur].ed.doc) {
+                names.push(h.text.clone())
+                at.push(h.line)
+            }
+            if q.is_empty() { for i in 0..names.len() { items.push(Item { label: names[i].clone(), tag: "${at[i]}" }) } }
+            else { for r in m.rank_lines(q, names.view_of(), 200, .Fuzzy) { items.push(Item { label: names[r.index].clone(), tag: "${at[r.index]}" }) } }
+        }
+        .Rename | .Folder => {}
+    }
+    a.palette.items = move items
+    a.palette.sel = 0
+    a.palette.first = 0
+    a.palette.wheel = 0.0
+}
+
+fn file_item(root: str, path: str) -> Item {
+    let d = dir_name(path)
+    let detail: str = if !root.is_empty() && d.len() > root.len() && d.starts_with(root) {
+        let s: view str = d[root.len() + 1..]
+        s.to_owned()
+    } else if d == root { "" } else { d }
+    Item { label: title_of(path), detail, tag: path.clone() }
+}
+
+pub struct Heading { pub text: str, pub level: u8, pub line: u64 }
+
+pub fn headings(d: Doc) -> Vec<Heading> {
+    let out: Vec<Heading> = []
+    for i in 0..d.lines.len() {
+        let l: view Line = d.lines[i]
+        if l.state != 0 || l.text.is_empty() || (l.text.byte(0) != '#' && l.text.byte(0) != ' ') { continue }
+        let b = classify(l.state, l.text)
+        if b.kind != .Heading { continue }
+        let s: view str = l.text[b.body..]
+        out.push(Heading { text: s.trim(), level: b.level, line: i })
+    }
+    out
+}
+
+priv fn App.accept(mut a: App, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    let p = std.mem.replace(mut a.palette, Palette {})
+    cmds.focus(ED_NODE())
+    match p.mode {
+        .Rename => {
+            if !a.rename_to(p.path, p.field.value) {
+                a.palette = move p
+                cmds.focus(PAL_FIELD())
+            }
+        }
+        .Folder => {
+            if !a.make_folder(p.path, p.field.value) {
+                a.palette = move p
+                cmds.focus(PAL_FIELD())
+            }
+        }
+        _ => {
+            if p.sel >= p.items.len() { return }
+            let tag = p.items[p.sel].tag.clone()
+            match p.mode {
+                .Files => { if tag.starts_with("/") { a.open_note(tag, false) } else { a.run(tag, mut cmds) } }
+                .Outline => { a.jump(std.num.parse_u64(tag) ?? 0) }
+                _ => { a.run(tag, mut cmds) }
+            }
+        }
+    }
+}
+
+pub fn App.jump(mut a: App, line: u64) needs { ui.WindowHost, Native } {
+    let c = a.cur
+    let l = std.num.min(line, a.notes[c].ed.doc.lines.len() - 1)
+    let b = classify(a.notes[c].ed.doc.lines[l].state, a.notes[c].ed.doc.lines[l].text)
+    a.notes[c].ed.doc.sels = [Sel.at(pos(l, b.body))]
+    a.notes[c].ed.top = l
+    a.notes[c].ed.off = 0.0 - EDGE_TOP - 24.0
+    a.fit()
+}
+
+// ---- Find
+
+pub fn App.refind(mut a: App) {
+    a.find.update(a.notes[a.cur].ed.doc)
+}
+priv fn App.find_step(mut a: App, forward: bool) needs { ui.WindowHost, Native } {
+    a.refind()
+    let n = a.find.hits.len()
+    if n == 0 { return }
+    let c = a.cur
+    let s = a.notes[c].ed.doc.sels[0]
+    let i = hit_from(a.find.hits, if forward { s.hi() } else { s.lo() })
+    let pick: u64 = if forward { if i < n { i } else { 0 } } else { if i > 0 { i - 1 } else { n - 1 } }
+    let p = a.find.hits[pick]
+    a.notes[c].ed.doc.sels = [Sel { anchor: p, head: pos(p.line, p.col + a.find.of.len()) }]
+    a.notes[c].ed.reveal()
+}
+
+pub fn App.replace(mut a: App, all: bool) needs { ui.WindowHost, Native } {
+    a.refind()
+    let c = a.cur
+    let len = a.find.of.len()
+    let with = a.find.with.value.clone()
+    if len == 0 || a.find.hits.is_empty() { return }
+    if all {
+        let was = a.notes[c].ed.head()
+        a.notes[c].ed.doc.sels = []
+        for h in a.find.hits { a.notes[c].ed.doc.sels.push(Sel { anchor: h, head: pos(h.line, h.col + len) }) }
+        a.notes[c].ed.insert(with, 0)
+        let p = a.notes[c].ed.doc.clamp(was)
+        a.notes[c].ed.doc.sels = [Sel.at(p)]
+        return
+    }
+    let s = a.notes[c].ed.doc.sels[0]
+    let on = false
+    let i = hit_from(a.find.hits, s.lo())
+    if i < a.find.hits.len() && a.find.hits[i] == s.lo() && s.hi() == pos(s.lo().line, s.lo().col + len) { on = true }
+    if on { a.notes[c].ed.insert(with, 0) }
+    a.find_step(true)
+}
+
+// ---- Commands
+
+/// Moves note `i` to a path the user chose, replacing what is there.
+pub fn App.save_as(mut a: App, i: u64, p: str) needs { std.sys.Fs, Native } {
+    let old = a.notes[i].path.clone()
+    if old == p {
+        let _ = a.save(i)
+        return
+    }
+    let mtime = a.notes[i].mtime
+    if !old.is_empty() && Native.mtime_ns(p) == 0 { let _ = Native.rename(old, p) }
+    a.notes[i].path = p.clone()
+    a.notes[i].file = ""
+    let auto = std.mem.replace(mut a.notes[i].auto, false)
+    a.notes[i].mtime = Native.mtime_ns(p)
+    a.notes[i].ed.doc.saved_rev = std.u64.MAX
+    a.notes[i].failed = 0
+    if !a.save(i) {
+        a.notes[i].path = old
+        a.notes[i].auto = auto
+        a.notes[i].mtime = mtime
+    } else { a.carry_pictures(old, p) }
+}
+
+/// The path commands act on: the row under the menu, or the open note.
+fn App.target(a: App) -> str {
+    if !a.menu_path.is_empty() || a.menu_tab != 0 { return a.menu_path.clone() }
+    a.notes[a.cur].path.clone()
+}
+
+pub fn App.run(mut a: App, tag: str, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    let c = a.cur
+    let edited = true
+    if tag == "bold" { a.notes[c].ed.toggle("**") }
+    else if tag == "italic" { a.notes[c].ed.toggle("*") }
+    else if tag == "strike" { a.notes[c].ed.toggle("~~") }
+    else if tag == "code" { a.notes[c].ed.toggle("`") }
+    else if tag == "link" { a.notes[c].ed.link() }
+    else if tag == "bullet" { a.notes[c].ed.mark_lines(.Bullet) }
+    else if tag == "number" { a.notes[c].ed.mark_lines(.Number) }
+    else if tag == "task" { a.notes[c].ed.mark_lines(.Task) }
+    else if tag == "quote" { a.notes[c].ed.mark_lines(.Quote) }
+    else if tag.len() == 2 && tag.byte(0) == 'h' { a.notes[c].ed.heading((tag.byte(1) - '0').to_u64()) }
+    else if tag == "undo" { a.notes[c].ed.doc.undo() }
+    else if tag == "redo" { a.notes[c].ed.doc.redo() }
+    else if tag == "cut" {
+        a.yank()
+        if a.notes[c].ed.is_carets() { a.notes[c].ed.delete_lines() } else { a.notes[c].ed.insert("", 0) }
+    }
+    else if tag == "paste" { a.paste() }
+    else { edited = false }
+    if edited {
+        a.notes[c].ed.reveal()
+        return
+    }
+    if a.run_file(tag, mut cmds) {}
+    else if tag == "copy" { a.yank() }
+    else if tag == "all" { a.notes[c].ed.select_all() }
+    else if tag == "new" || tag == "tab" {
+        let dir = a.new_dir()
+        a.fresh(if tag == "new" { "# " } else { "" }, dir)
+        cmds.focus(ED_NODE())
+    }
+    else if tag == "open" || tag == "folder" {
+        let only_dir = tag == "folder"
+        let o = ui.desktop.OpenFileOptions { can_choose_files: !only_dir, can_choose_directories: true, allows_multiple: !only_dir }
+        if (try ui.desktop.Host.open_files(o)).ok() is .Some(.Some(list)) { for p in list { a.open_any(p) } }
+    }
+    else if tag == "palette" { a.show_palette(.Files, "", mut cmds) }
+    else if tag == "commands" { a.show_palette(.Commands, "", mut cmds) }
+    else if tag == "outline" { a.show_palette(.Outline, "", mut cmds) }
+    else if tag == "rename" { if !a.target().is_empty() { a.show_palette(.Rename, a.target(), mut cmds) } }
+    else if tag == "newfolder" {
+        let t = a.menu_path.clone()
+        let d: str = if t.is_empty() { a.tree.root.clone() } else if Native.is_dir(t) == 1 { t } else { dir_name(t) }
+        if !d.is_empty() { a.show_palette(.Folder, d, mut cmds) }
+    }
+    else if tag == "trash" {
+        let t = a.target()
+        if !t.is_empty() {
+            // What goes to the Trash is the latest text.
+            for i in 0..a.notes.len() { if a.notes[i].path == t || a.notes[i].path.starts_with("$t/") { if !a.save(i) && !a.rescue(i) { return } } }
+            if Native.trash(t) == 1 {
+                let i = a.notes.len()
+                while i > 0 {
+                    i -= 1
+                    if a.notes[i].path == t || a.notes[i].path.starts_with("$t/") { a.drop_tab(i) }
+                }
+                a.forget(t)
+                a.tree.refresh()
+            } else { a.warn("“${title_of(t)}” can’t be moved to the Trash", 0) }
+        }
+    }
+    else if tag == "reveal" { if !a.target().is_empty() { let _ = try ui.desktop.Host.reveal_file(a.target()) } }
+    else if tag == "revealroot" { let _ = try ui.desktop.Host.reveal_file(a.tree.root) }
+    else if tag == "save" {
+        // A note no folder was chosen for asks where to go; until then it is kept as a draft.
+        if a.tree.root.is_empty() && (a.notes[c].path.is_empty() || a.notes[c].path.starts_with("${a.drafts()}/")) {
+            let o = ui.desktop.SaveFileOptions { default_name: .Some("${a.name(c)}.md") }
+            if (try ui.desktop.Host.save_file(o)).ok() is .Some(.Some(p)) { a.save_as(c, p) }
+            return
+        }
+        a.notes[c].failed = 0
+        let _ = a.save(c)
+    }
+    else if tag == "reload" { a.reload(c) }
+    else if tag == "keep" {
+        a.notes[c].mtime = Native.mtime_ns(a.notes[c].path)
+        a.notes[c].conflict = false
+        a.notes[c].ed.doc.saved_rev = std.u64.MAX
+        let _ = a.save(c)
+    }
+    else if tag == "close" {
+        // Nothing is left to close but the window.
+        if a.notes.len() == 1 && a.untouched(0) { if a.finish() { cmds.quit() } } else { a.close_tab(a.aim()) }
+    }
+    else if tag == "html" {
+        let src = a.notes[c].ed.doc.to_text()
+        let _ = Native.copy_html(md.to_html_with(src, md.Options.gfm()), src)
+    }
+    else if tag == "sidebar" {
+        a.cfg.sidebar = !a.cfg.sidebar
+        a.shut = a.now
+    }
+    else if tag == "focus" { a.cfg.focus = match a.cfg.focus { .Off => .Sentence, .Sentence => .Paragraph, .Paragraph => .Off } }
+    else if tag == "focus0" { a.cfg.focus = .Off }
+    else if tag == "focus1" { a.cfg.focus = .Sentence }
+    else if tag == "focus2" { a.cfg.focus = .Paragraph }
+    else if tag == "typewriter" {
+        a.cfg.typewriter = !a.cfg.typewriter
+        a.fit()
+        a.notes[c].ed.reveal()
+    }
+    else if tag == "speech" { a.cfg.speech = !a.cfg.speech }
+    else if tag == "check" { a.cfg.check = !a.cfg.check }
+    else if tag == "settings" {
+        a.settings = !a.settings
+        a.prefs_y = 0.0
+        cmds.focus(ED_NODE())
+    }
+    else if tag == "theme" { a.cfg.mode = if a.pal.dark { .Light } else { .Dark } }
+    else if tag == "mode0" { a.cfg.mode = .System }
+    else if tag == "replacebar" { a.find.more = !a.find.more }
+    else if tag == "mode1" { a.cfg.mode = .Light }
+    else if tag == "mode2" { a.cfg.mode = .Dark }
+    else if tag == "accent0" { a.cfg.blue = false }
+    else if tag == "accent1" { a.cfg.blue = true }
+    else if tag.starts_with("font") { a.cfg.font = (tag.byte(4) - '0').to_u64() }
+    else if tag.starts_with("measure") { a.cfg.measure = (std.num.parse_u64(tag[7..]) ?? 44).to_f32() }
+    else if tag == "zoomin" { a.cfg.size = std.num.min(a.cfg.size + 1.0, 40.0) }
+    else if tag == "zoomout" { a.cfg.size = std.num.max(a.cfg.size - 1.0, 10.0) }
+    else if tag == "zoom0" { a.cfg.size = 16.0 }
+    else if tag.starts_with("count") && tag.len() == 6 { a.cfg.counts = a.cfg.counts ^ (1 << (tag.byte(5) - '0').to_u64()) }
+    else if tag == "counts" || tag.starts_with("ask:") { a.ask(tag) }
+    else if tag == "names0" { a.cfg.titles = true }
+    else if tag == "names1" { a.cfg.titles = false }
+    else if tag == "find" {
+        if !a.find.open { a.find.more = false }
+        a.find.open = true
+        let s = a.notes[c].ed.doc.sels[0]
+        if !s.is_caret() && s.lo().line == s.hi().line { a.find.q.set(a.notes[c].ed.doc.text_in(s.lo(), s.hi())) }
+        a.find.q.select_all()
+        a.refind()
+        cmds.focus(FIND_FIELD())
+    }
+    else if tag == "next" { a.find_step(true) }
+    else if tag == "prev" { a.find_step(false) }
+    else if tag == "replace" { a.replace(false) }
+    else if tag == "replaceall" { a.replace(true) }
+    else if tag == "back" { a.travel(false) }
+    else if tag == "fwd" { a.travel(true) }
+    else if tag == "escape" { a.escape(mut cmds) }
+    a.menu_path = ""
+    if a.cfg.focus != a.notes[a.cur].ed.focus || tag.starts_with("mode") || tag == "theme" || tag.starts_with("accent") { a.theme() }
+}
+
+priv fn App.escape(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.shelf.carry.on { a.shelf.carry = Carry {} }
+    else if a.comp.open { let _ = a.complete_key(.Escape, ui.Mods {}) }
+    else if a.palette.open { a.palette = Palette {} }
+    else if a.settings { a.settings = false }
+    else if a.find.open { a.find.open = false }
+    else if a.heads.open { a.heads.open = false }
+    else {
+        let s = a.notes[a.cur].ed.doc.sels[0]
+        a.notes[a.cur].ed.doc.sels = [if a.notes[a.cur].ed.doc.sels.len() > 1 { s } else { Sel.at(s.head) }]
+    }
+    cmds.focus(ED_NODE())
+}
+
+priv fn App.yank(mut a: App) needs { ui.WindowHost } {
+    let t = a.notes[a.cur].ed.copied()
+    a.whole = if a.notes[a.cur].ed.is_carets() { t.clone() } else { "" }
+    let _ = ui.WindowHost.clipboard_write(a.host, t)
+}
+
+priv fn App.paste(mut a: App) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    if a.paste_picture() { return }
+    let buf: Vec<u8> = std.Vec.filled(1 << 16, 0)
+    let n = ui.WindowHost.clipboard_read(a.host, mut buf)
+    if n > buf.len() {
+        buf = std.Vec.filled(n, 0)
+        n = ui.WindowHost.clipboard_read(a.host, mut buf)
+    }
+    if n == 0 || n > buf.len() { return }
+    let t = std.text.from_utf8_lossy(buf[0..n]).replace("\r\n", "\n")
+    if !t.is_empty() && t == a.whole && a.notes[a.cur].ed.is_carets() && a.notes[a.cur].ed.doc.sels.len() == 1 {
+        a.notes[a.cur].ed.paste_lines(t)
+        return
+    }
+    // Several lines pasted into a new note are the note.
+    if a.notes[a.cur].auto && a.untouched(a.cur) && t.trim_view().contains("\n") { a.notes[a.cur].ed.select_all() }
+    a.notes[a.cur].ed.paste(t)
+}
+
+// ---- Messages
+
+/// True for keys the editor acts on itself; the rest reach menus, shortcuts or text input.
+pub fn wants(key: ui.KeyIn, m: ui.Mods) -> bool {
+    match key {
+        .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Enter | .Backspace | .Delete | .Tab | .Escape => true
+        .Char { ch } => if m.cmd { !(ch == 'q' || ch == 'h' || ch == 'm') } else { m.ctrl && !m.opt && ctrl_key(ch) != "" }
+        _ => false
+    }
+}
+
+/// What Control and a letter do in every Mac text view.
+priv fn ctrl_key(ch: u32) -> str {
+    let k = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+    match k {
+        'a' => "home"
+        'e' => "end"
+        'f' => "right"
+        'b' => "left"
+        'n' => "down"
+        'p' => "up"
+        'd' => "delete"
+        'h' => "back"
+        'k' => "kill"
+        'o' => "open"
+        't' => "swap"
+        _ => ""
+    }
+}
+
+priv fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    let c = a.cur
+    let sh = m.shift
+    if a.complete_key(key, m) {
+        a.notes[c].ed.reveal()
+        return
+    }
+    if key is .Char { ch } && m.ctrl && !m.cmd {
+        let k = ctrl_key(ch)
+        let to: Option<Move> = if k == "home" { .Some(.LineStart) } else if k == "end" { .Some(.LineEnd) } else if k == "right" { .Some(.Right) } else if k == "left" { .Some(.Left) } else if k == "down" { .Some(.Down) } else if k == "up" { .Some(.Up) } else { .None }
+        if to is .Some(v) {
+            a.notes[c].ed.go(v, sh)
+            return
+        }
+        if k == "delete" { a.notes[c].ed.erase(.Right) }
+        else if k == "back" { a.notes[c].ed.erase(.Left) }
+        else if k == "kill" { a.notes[c].ed.erase(.LineEnd) }
+        else if k == "swap" { a.notes[c].ed.transpose() }
+        else if k == "open" {
+            a.notes[c].ed.insert("\n", 0)
+            a.notes[c].ed.go(.Left, false)
+        }
+        a.notes[c].ed.reveal()
+        return
+    }
+    let mv: Option<Move> = match key {
+        .Left => .Some(if m.cmd { .LineStart } else if m.opt { .WordLeft } else { .Left })
+        .Right => .Some(if m.cmd { .LineEnd } else if m.opt { .WordRight } else { .Right })
+        .Up => .Some(if m.cmd { .DocStart } else { .Up })
+        .Down => .Some(if m.cmd { .DocEnd } else { .Down })
+        .Home => .Some(.LineStart)
+        .End => .Some(.LineEnd)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        _ => .None
+    }
+    if key is .Left | .Right && m.cmd && (m.ctrl || m.opt) {
+        a.run(if key == .Left { "back" } else { "fwd" }, mut cmds)
+        return
+    }
+    if key is .Up | .Down && m.opt {
+        a.notes[c].ed.shift_lines(key == .Down, sh)
+        a.notes[c].ed.reveal()
+        return
+    }
+    if mv is .Some(v) {
+        a.notes[c].ed.go(v, sh)
+        return
+    }
+    match key {
+        .Enter => {
+            if m.cmd && sh {
+                let l: view Line = a.notes[c].ed.doc.lines[a.notes[c].ed.head().line]
+                if classify(l.state, l.text).kind == .Task { a.tick_here() } else { a.notes[c].ed.mark_lines(.Task) }
+            }
+            else if m.cmd { a.notes[c].ed.open_line(false) }
+            else if sh { a.notes[c].ed.insert("\n", 0) }
+            else { a.notes[c].ed.enter() }
+        }
+        .Backspace => { a.notes[c].ed.erase(if m.cmd { .LineStart } else if m.opt { .WordLeft } else { .Left }) }
+        .Delete => { a.notes[c].ed.erase(if m.opt { .WordRight } else { .Right }) }
+        .Tab => {
+            if m.ctrl {
+                let n = a.notes.len()
+                a.cur = if sh { (a.cur + n - 1) % n } else { (a.cur + 1) % n }
+                return
+            }
+            a.notes[c].ed.indent(sh)
+        }
+        .Escape => {
+            a.escape(mut cmds)
+            return
+        }
+        .Char { ch } => {
+            let k = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+            if k >= '1' && k <= '9' && !m.opt && !sh {
+                let i = (k - '1').to_u64()
+                if i < a.notes.len() { a.cur = i }
+                return
+            }
+            if m.opt && k >= '0' && k <= '6' { a.notes[c].ed.heading((k - '0').to_u64()) }
+            else if k == ']' || k == '[' { a.notes[c].ed.indent(k == '[') }
+            else if k == 'd' { a.notes[c].ed.select_next(false) }
+            else if k == 'l' && sh { a.notes[c].ed.select_next(true) }
+            else if k == 'k' && sh { a.notes[c].ed.delete_lines() }
+            else {
+                let tag = match k {
+                    'z' => if sh { "redo" } else { "undo" }
+                    'a' => "all"
+                    'c' => if sh { "html" } else { "copy" }
+                    'x' => if sh { "strike" } else { "cut" }
+                    'v' => "paste"
+                    'f' => "find"
+                    'g' => if sh { "prev" } else { "next" }
+                    'j' => "outline"
+                    'b' => "bold"
+                    'i' => "italic"
+                    'e' => "code"
+                    'k' => "link"
+                    'n' => "new"
+                    't' => "tab"
+                    'w' => "close"
+                    's' => "save"
+                    'o' => if m.opt { "folder" } else if sh { "open" } else { "palette" }
+                    '7' => "number"
+                    '8' => "bullet"
+                    '9' => "task"
+                    '.' => if sh { "quote" } else { "" }
+                    'p' => if sh { "commands" } else { "palette" }
+                    ',' => "settings"
+                    '\\' => "sidebar"
+                    '=' | '+' => "zoomin"
+                    '-' => "zoomout"
+                    '0' => "zoom0"
+                    _ => ""
+                }
+                a.run(tag, mut cmds)
+                return
+            }
+        }
+        _ => {}
+    }
+    a.notes[c].ed.reveal()
+}
+
+priv fn App.tick_here(mut a: App) {
+    let l = a.notes[a.cur].ed.head().line
+    a.notes[a.cur].ed.tick(l)
+}
+
+priv fn App.press(mut a: App, x: f32, y: f32, clicks: u32, m: ui.Mods) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    let c = a.cur
+    let (_, cx) = a.column()
+    let near = (x - a.press_x).abs() < 4.0 && (y - a.press_y).abs() < 4.0
+    a.let_go(c)
+    a.press_x = x
+    a.press_y = y
+    if !m.shift && !m.opt {
+        // Links and boxes act on release and leave the caret alone.
+        if a.on_copy(x, y) { a.tap = .Copy }
+        else if a.box_at(x, y) is .Some(l) { a.tap = .Check { line: l } }
+        else if a.link_at(x, y) is .Some(t) { a.tap = .Link { to: t } }
+        if a.tap != .None { return }
+    }
+    let p = a.notes[c].ed.hit(x - cx, y)
+    // The first click may have opened marks and moved the word away from under the second.
+    if clicks > 1 && near { p = a.notes[c].ed.doc.clamp(a.press_at) }
+    a.press_at = p
+    if m.cmd {
+        let t = target_at(a.notes[c].ed.doc.lines[p.line].text, p.col)
+        if t is .Some(link) {
+            a.follow(link)
+            return
+        }
+    }
+    a.dragging = true
+    a.notes[c].ed.doc.held = a.notes[c].ed.doc.sels.clone()
+    if m.opt {
+        a.notes[c].ed.doc.sels.push(Sel.at(p))
+        merge_sels(mut a.notes[c].ed.doc)
+    } else if m.shift {
+        let s = a.notes[c].ed.doc.sels[0]
+        a.notes[c].ed.doc.sels = [Sel { anchor: s.anchor, head: p }]
+    } else if clicks == 2 {
+        a.notes[c].ed.select_word(p)
+    } else if clicks >= 3 {
+        a.notes[c].ed.doc.sels = [Sel { anchor: pos(p.line, 0), head: pos(p.line, a.notes[c].ed.doc.lines[p.line].text.len()) }]
+    } else {
+        a.notes[c].ed.doc.sels = [Sel.at(p)]
+    }
+}
+
+/// Ends a press without acting on it, so what note `c` shows follows its caret again.
+priv fn App.let_go(mut a: App, c: u64) {
+    a.dragging = false
+    a.tap = .None
+    if c < a.notes.len() { a.notes[c].ed.doc.held.clear() }
+}
+
+/// Acts on the press that ended.
+priv fn App.release(mut a: App) needs { ui.desktop.Host, std.sys.Fs, Native, ui.WindowHost } {
+    let t = std.mem.replace(mut a.tap, .None)
+    a.let_go(a.cur)
+    match t {
+        .None => {}
+        .Copy => { a.copy_code() }
+        .Check { line } => { if line < a.notes[a.cur].ed.doc.lines.len() { a.notes[a.cur].ed.tick(line) } }
+        .Link { to } => { a.follow(to) }
+    }
+}
+
+/// A click with another button leaves a selection it falls in, so the menu can act on it.
+priv fn App.point_at(mut a: App, x: f32, y: f32) needs { ui.WindowHost } {
+    let (_, cx) = a.column()
+    let c = a.cur
+    a.let_go(c)
+    let p = a.notes[c].ed.hit(x - cx, y)
+    for s in a.notes[c].ed.doc.sels { if !s.is_caret() && p >= s.lo() && p <= s.hi() { return } }
+    a.notes[c].ed.doc.sels = [Sel.at(p)]
+}
+
+priv fn App.drag_to(mut a: App, x: f32, y: f32) needs { ui.WindowHost } {
+    if a.tap != .None {
+        if (x - a.press_x).abs() > 4.0 || (y - a.press_y).abs() > 4.0 { a.tap = .None }
+        return
+    }
+    if !a.dragging { return }
+    a.drag_x = x
+    a.drag_y = y
+    let c = a.cur
+    let (_, cx) = a.column()
+    let p = a.notes[c].ed.hit(x - cx, std.num.clamp(y, 0.0, a.ed_h() - 1.0))
+    let k = a.notes[c].ed.doc.sels.len() - 1
+    a.notes[c].ed.doc.sels[k].head = p
+    a.notes[c].ed.reveal_x(p)
+}
+
+priv fn App.native(mut a: App, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    let buf: Vec<u8> = std.Vec.filled(8192, 0)
+    let tree = false
+    let disk = false
+    let files: Vec<str> = []
+    loop {
+        let n = Native.next_event(mut buf)
+        if n == 0 { break }
+        let kind = buf[0]
+        let what: str = std.text.from_utf8_lossy(buf[1..n])
+        if kind == 'o' { a.open_any(what) }
+        else if kind == 'm' { a.run(what, mut cmds) }
+        else if kind == 'a' { a.theme() }
+        else if kind == 'p' {
+            a.menu_path = a.shelf.menu.clone()
+            a.menu_tab = a.shelf.menu_tab
+            a.run(what, mut cmds)
+            a.menu_path = ""
+            a.menu_tab = 0
+        }
+        else if kind == 'c' {
+            disk = true
+            files.push(what)
+        }
+        else if kind == 't' {
+            tree = true
+            disk = true
+            // Folders came or went, and notes with them.
+            if what == "d" && !a.tree.root.is_empty() { let _ = Native.scan(a.tree.root) }
+        }
+        else if kind == 'n' { a.scanned(what) }
+        else if kind == 'i' {
+            let sp = what.find_from(" ", 0) ?? 0
+            let t: view str = what[sp + 1..]
+            a.notes[a.cur].ed.accent(std.num.parse_u64(what[..sp]) ?? 0, t.to_owned())
+            a.notes[a.cur].ed.reveal()
+        }
+        else if kind == 'r' {
+            let sp = what.find_from(" ", 0) ?? 0
+            a.menu_at((std.num.parse_u64(what[..sp]) ?? 0).to_f32(), (std.num.parse_u64(what[sp + 1..]) ?? 0).to_f32())
+        }
+        else if kind == 'd' { a.dropped(what) }
+    }
+    if !files.is_empty() { a.touched(files) }
+    if disk { a.check_disk() }
+    if tree && !a.tree.root.is_empty() {
+        a.tree.refresh()
+        a.tree.indexed = false
+    }
+}
+
+pub fn App.wake(mut a: App) {
+    a.caret_on = true
+    a.caret_ink = 1.0
+    a.blinks = 0
+    a.blink_at = a.now + 600_000_000
+}
+
+/// Applies one message, then lays out what the next frame shows.
+pub fn App.update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    if a.host != 0 { a.now = ui.WindowHost.now_ns() }
+    let rev = a.notes[a.cur].ed.doc.rev
+    let c = a.cur
+    a.notes[c].ed.now_ns = a.now
+    match move m {
+        .Start(h) => {
+            a.host = h
+            a.now = ui.WindowHost.now_ns()
+            a.ready = true
+            a.theme()
+            let _ = Native.menus()
+            if a.live {
+                let _ = Native.dress()
+                let _ = Native.take_drops()
+            }
+            a.has_duo = Native.has_font("iA Writer Duo S") == 1
+            if a.cfg.font == 3 && !a.has_duo { a.cfg.font = 0 }
+            cmds.focus(ED_NODE())
+            a.wake()
+        }
+        .Win { w, h, focused } => {
+            a.w = w
+            a.h = h
+            if a.focused && !focused {
+                a.let_go(c)
+                a.save_all()
+            }
+            if !a.focused && focused { a.check_disk() }
+            a.focused = focused
+            if focused && !a.grabbed { cmds.after(std.time.millis(0), .Grab(0)) }
+            a.wake()
+        }
+        .Key { key, mods } => {
+            a.wake()
+            if a.settings { return }
+            a.tap = .None
+            a.notes[c].ed.doc.held.clear()
+            a.key(key, mods, mut cmds)
+        }
+        .Text(t) => {
+            a.wake()
+            if a.settings { return }
+            a.quiet = a.cfg.focus != .Off
+            a.tap = .None
+            a.notes[c].ed.compose = ""
+            a.notes[c].ed.typed(t)
+            a.notes[c].ed.reveal()
+            a.complete(true)
+        }
+        .Compose(t) => { if !a.settings { a.notes[c].ed.compose = t } }
+        .Down { x, y, clicks, mods } => {
+            a.wake()
+            a.press(x, y, clicks, mods)
+        }
+        .Drag { x, y } => { a.drag_to(x, y) }
+        .Aim { x, y } => {
+            a.wake()
+            a.point_at(x, y)
+        }
+        .Over(o) => {
+            if !o.area.on || o.area.first != a.over.area.first { a.copied = 0 }
+            a.over = o
+            a.quiet = false
+            a.show_cursor()
+        }
+        .Unsay => { if a.now - a.said_at >= SAID_FOR { a.said = "" } }
+        .DragTick => {
+            let d = if a.drag_y < DRAG_EDGE { a.drag_y - DRAG_EDGE } else { a.drag_y - a.ed_h() + DRAG_EDGE }
+            a.notes[c].ed.scroll_by(std.num.clamp(d * 0.4, -60.0, 60.0))
+            a.drag_to(a.drag_x, a.drag_y)
+        }
+        .Up => { a.release() }
+        .CompPick(i) => {
+            a.complete_with(i)
+            a.notes[c].ed.reveal()
+            cmds.focus(ED_NODE())
+        }
+        .CompWheel(d) => {
+            let n = a.comp.items.len()
+            if n > COMP_ROWS {
+                a.comp.wheel = std.num.clamp(a.comp.wheel + d, 0.0, (n - COMP_ROWS).to_f32() * COMP_H)
+                a.comp.first = (a.comp.wheel / COMP_H).to_u64()
+            }
+        }
+        .Wheel(d) => {
+            a.notes[c].ed.scroll_by(d)
+            a.scroll_ink = 1.0
+            a.scroll_until = a.now + 700_000_000
+        }
+        .Slide { x, y, dx, dy } => {
+            let _ = x
+            if !a.slide(y, dx) { a.notes[c].ed.scroll_by(dy) }
+        }
+        .Rail(open) => { a.rail_open(open) }
+        .RailTo(l) => {
+            a.show_line(l)
+            cmds.focus(ED_NODE())
+        }
+        .RailWheel(d) => { a.rail_scroll(d) }
+        .Fade => {
+            a.scroll_ink = std.num.max(a.scroll_ink - 0.14, 0.0)
+            a.scroll_until = a.now + 16_000_000
+        }
+        .SideWheel(d) => { a.side_to(a.tree.scroll + d) }
+        .Hover => { a.quiet = false }
+        .Focused(b) => {
+            a.typing_here = b
+            a.grabbed = a.grabbed || b
+            a.wake()
+            if b { cmds.after(std.time.millis(60), .Ime) }
+        }
+        .Row(i) => { a.pick_row(i, mut cmds) }
+        .Lead(i) => { a.pick_lead(i, mut cmds) }
+        .Carry { row, phase, x, y } => { a.carried(row, phase, x, y, mut cmds) }
+        // A request for focus is dropped while the page is not drawn yet, as at launch. Without this,
+        // typing does nothing in a new window until the first click.
+        .Grab(tries) => {
+            if a.grabbed || a.palette.open || a.settings || a.find.open || tries > 60 { return }
+            cmds.focus(ED_NODE())
+            cmds.after(std.time.millis(16), .Grab(tries + 1))
+        }
+        .CarryTick => {
+            let d = a.carry_pull()
+            if d != 0.0 {
+                a.side_to(a.tree.scroll + d)
+                a.aim_drop()
+            }
+        }
+        .TabOver(i) => { a.shelf.over = i }
+        .Tab(i) => {
+            if i < a.notes.len() { a.cur = i }
+            a.settings = false
+        }
+        .CloseTab(i) => { a.close_tab(i) }
+        .Run(t) => { a.run(t, mut cmds) }
+        .Jump(l) => { a.jump(l) }
+        .PalField(ch) => {
+            if a.palette.field.apply_change(ch) is .Changed { a.fill_palette() }
+        }
+        .PalMove(d) => {
+            let n = a.palette.items.len()
+            if n > 0 {
+                let s = if d > 0 { (a.palette.sel + 1) % n } else { (a.palette.sel + n - 1) % n }
+                a.palette.sel = s
+                if s < a.palette.first { a.palette.first = s }
+                if s >= a.palette.first + a.pal_rows() { a.palette.first = s + 1 - a.pal_rows() }
+                a.palette.wheel = a.palette.first.to_f32() * a.pal_h()
+            }
+        }
+        .PalWheel(d) => {
+            let n = a.palette.items.len()
+            if n > a.pal_rows() {
+                a.palette.wheel = std.num.clamp(a.palette.wheel + d, 0.0, (n - a.pal_rows()).to_f32() * a.pal_h())
+                a.palette.first = (a.palette.wheel / a.pal_h()).to_u64()
+            }
+        }
+        .PalPick(i) => {
+            if i != std.u64.MAX { a.palette.sel = i }
+            a.accept(mut cmds)
+        }
+        .FindField(ch) => {
+            if a.find.q.apply_change(ch) is .Changed {
+                a.refind()
+                let s = a.notes[c].ed.doc.sels[0]
+                a.notes[c].ed.doc.sels = [Sel.at(s.lo())]
+                a.find_step(true)
+            }
+        }
+        .WithField(ch) => { let _ = a.find.with.apply_change(ch) }
+        .Native => { a.native(mut cmds) }
+        .Blink => {
+            // Straight on and off like the original's. A fade would redraw the window five times as often.
+            a.caret_on = !a.caret_on
+            a.caret_ink = if a.caret_on { 1.0 } else { 0.0 }
+            a.blinks += 1
+            a.blink_at = a.now + 600_000_000
+            // A caret left alone stays on, so an idle window draws nothing.
+            if a.blinks >= 20 { a.caret_on = true; a.caret_ink = 1.0 }
+            a.place_ime()
+            return
+        }
+        .Autosave(r) => { if a.notes[a.cur].ed.doc.rev == r { let _ = a.save(a.cur) } }
+        .Ime => {}
+        .SideDrag(x) => { a.cfg.side_w = std.num.clamp(round_px(std.num.max(x, 0.0)), 220.0, 480.0) }
+        .PrefsWheel(d) => { a.prefs_y = std.num.clamp(a.prefs_y + d, 0.0, std.num.max(a.prefs_h() - a.ed_h(), 0.0)) }
+        .Quit => {
+            if a.finish() { cmds.quit() }
+        }
+    }
+    if c != a.cur && c < a.notes.len() {
+        a.notes[c].ed.compose = ""
+        a.let_go(c)
+        a.comp = Complete {}
+        if a.save(c) { a.settle_name(c) }
+    }
+    if a.notes[a.cur].auto && !a.notes[a.cur].path.is_empty() && a.notes[a.cur].ed.head().line != title_line(a.notes[a.cur].ed.doc) { a.settle_name(a.cur) }
+    a.complete(false)
+    if a.said_at == a.now && !a.said.is_empty() { cmds.after(std.time.millis(3050), .Unsay) }
+    a.fit()
+    a.dress()
+    a.heads.update(a.notes[a.cur].ed.doc)
+    if a.find.open { a.refind() }
+    let now_rev = a.notes[a.cur].ed.doc.rev
+    if c == a.cur && now_rev != rev {
+        cmds.after(std.time.millis(800), .Autosave(now_rev))
+        // Typing without a pause is saved too.
+        if a.notes[c].since == 0 { a.notes[c].since = a.now } else if a.now - a.notes[c].since > SAVE_EVERY {
+            a.notes[c].since = a.now
+            let _ = a.save(c)
+        }
+    }
+    a.place_ime()
+}
+
+const SAID_FOR: u64 = 3_000_000_000
+
+priv fn App.show_cursor(a: App) needs { ui.WindowHost } {
+    if a.host == 0 { return }
+    let k = if a.over.shape == 1 { ui.PointerCursor.Pointer } else if a.over.shape == 2 { ui.PointerCursor.Text } else { ui.PointerCursor.Default }
+    let _ = ui.WindowHost.set_cursor(a.host, k.raw())
+}
+
+/// Start of the ranges reported to input methods, which tells `native/shim.m` the caret is this one.
+const EDITOR_CARET: u32 = 1 << 30
+
+/// Tells input methods where the caret is. Without this the system gives the window no composed text:
+/// no Japanese, no accents, no Option characters.
+priv fn App.place_ime(mut a: App) needs { ui.WindowHost } {
+    if a.host == 0 { return }
+    if !a.typing_here || a.palette.open || a.settings {
+        if a.ime { let _ = ui.WindowHost.set_ime_cursor(a.host, [ui.ImeCursor.inactive()]) }
+        a.ime = false
+        return
+    }
+    let (_, cx) = a.column()
+    let e: view Ed = a.notes[a.cur].ed
+    let p = e.head()
+    let y: f32 = 0.0
+    for s in e.shown { if s.line == p.line { y = s.y } }
+    let r = e.row_at(p)
+    let (ry, rh) = e.row_box(p.line, r)
+    let at = ui.Rect.new(a.w - a.ed_w() + cx + e.caret_x(p, r), y + ry, 1.5, rh)
+    let _ = ui.WindowHost.set_ime_cursor(a.host, [ui.ImeCursor.at(at, EDITOR_CARET, EDITOR_CARET)])
+    a.ime = true
+}

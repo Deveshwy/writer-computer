@@ -1,0 +1,1378 @@
+/// Sets TeX math as a book would: source in, glyphs and rules out. Unknown commands give up quietly.
+namespace writer
+
+/// Atom classes; spacing depends on neighbours.
+pub const A_ORD: u32 = 0
+pub const A_OP: u32 = 1
+pub const A_BIN: u32 = 2
+pub const A_REL: u32 = 3
+pub const A_OPEN: u32 = 4
+pub const A_CLOSE: u32 = 5
+pub const A_PUNCT: u32 = 6
+pub const A_INNER: u32 = 7
+const A_SPACE: u32 = 8
+const A_NONE: u32 = 9
+
+/// Space between two classes in eighteenths of an em; negative ones vanish in scripts.
+const GAPS: [[f32; 8]; 8] = [
+    [0.0, 3.0, -4.0, -5.0, 0.0, 0.0, 0.0, -3.0],
+    [3.0, 3.0, 0.0, -5.0, 0.0, 0.0, 0.0, -3.0],
+    [-4.0, -4.0, 0.0, 0.0, -4.0, 0.0, 0.0, -4.0],
+    [-5.0, -5.0, 0.0, 0.0, -5.0, 0.0, 0.0, -5.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 3.0, -4.0, -5.0, 0.0, 0.0, 0.0, -3.0],
+    [-3.0, -3.0, 0.0, -3.0, -3.0, -3.0, -3.0, -3.0],
+    [-3.0, 3.0, -4.0, -5.0, -3.0, 0.0, -3.0, -3.0]
+]
+
+/// A glyph of the math font. `x` and `y` are its origin, `y` up from the baseline.
+@derive(Copy)
+pub struct Gl {
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub gid: u32
+    pub ink: u32
+    /// Its place in `Set.text`, and how many spaces lead it there.
+    pub at: u32 = 0
+    pub pre: u32 = 0
+}
+
+/// A rule. `y` is its lower edge; `tie` is one past the glyph it must meet, or 0.
+@derive(Copy)
+pub struct Bar { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub tie: u32, pub ink: u32 }
+
+/// A set formula, measured from the left end of its baseline.
+pub struct Set {
+    pub w: f32 = 0.0
+    pub asc: f32 = 0.0
+    pub desc: f32 = 0.0
+    pub gls: Vec<Gl> = []
+    pub bars: Vec<Bar> = []
+    /// Every glyph as characters of the drawing font.
+    pub text: str = ""
+    /// Source bytes it covers, when it is one line of a longer formula.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    /// Width without the space a line may end on.
+    pub trim: f32 = 0.0
+}
+
+/// The style in force: em in points, 0 display to 3 second-order script, alphabet and color.
+@derive(Copy)
+struct St { em: f32, lvl: u32 = 1, cramp: bool = false, font: u32 = 0, ink: u32 = 0 }
+
+struct Atom {
+    kind: u32 = A_ORD
+    set: Set = Set {}
+    /// Lean past the advance, owed to whatever stands upright next.
+    lean: f32 = 0.0
+    gid: u32 = 0
+    /// 1 takes limits in display, 2 always.
+    lim: u32 = 0
+    slant: bool = false
+    tight: bool = false
+    end: u64 = 0
+}
+
+/// A place a long formula may break: after a relation or operator.
+@derive(Copy)
+struct Cut { x: f32, trim: f32, gls: u64, bars: u64, src: u64 }
+
+struct Tex { s: Vec<u8>, i: u64 = 0, bad: bool = false, top: bool = false, cuts: Vec<Cut> = [], tag: Option<Set> = .None, deep: u64 = 0 }
+
+fn St.size(s: St) -> f32 {
+    let k: f32 = if s.lvl < 2 { 1.0 } else if s.lvl == 2 { 0.7 } else { 0.55 }
+    (s.em * k * 16.0 + 0.5).to_u32().to_f32() / 16.0
+}
+priv fn St.sup(s: St) -> St { St { lvl: if s.lvl < 2 { 2 } else { 3 }, ..s } }
+priv fn St.sub(s: St) -> St { St { cramp: true, ..s.sup() } }
+priv fn St.num(s: St) -> St { St { lvl: std.num.min(s.lvl + 1, 3), ..s } }
+priv fn St.den(s: St) -> St { St { cramp: true, ..s.num() } }
+priv fn St.tight(s: St) -> St { St { cramp: true, ..s } }
+/// Thickness of a fraction bar, in whole pixels of a Retina screen.
+priv fn St.rule(s: St) -> f32 { std.num.max(0.5, (s.size() * 0.058 * 2.0 + 0.5).to_u32().to_f32() / 2.0) }
+
+priv fn big(a: f32, b: f32) -> f32 { std.num.max(a, b) }
+
+/// Puts `b` into `s`, shifted.
+fn Set.add(mut s: Set, b: Set, dx: f32, dy: f32) {
+    let base = s.gls.len().to_u32()
+    for g in b.gls { s.gls.push(Gl { x: g.x + dx, y: g.y + dy, ..g }) }
+    for r in b.bars { s.bars.push(Bar { x: r.x + dx, y: r.y + dy, tie: if r.tie == 0 { 0 } else { r.tie + base }, ..r }) }
+    s.asc = big(s.asc, b.asc + dy)
+    s.desc = big(s.desc, b.desc - dy)
+}
+
+/// `b` moved up by `dy`.
+priv fn Set.raised(b: Set, dy: f32) -> Set {
+    let s = Set { w: b.w, asc: b.asc + dy, desc: b.desc - dy }
+    s.add(b, 0.0, dy)
+    s
+}
+
+/// One glyph.
+fn MathFont.one(mut f: MathFont, g: u32, st: St) -> Set needs { Native } {
+    let z = st.size()
+    let b = f.gm(g)
+    Set { w: b.adv * z, asc: b.t * z, desc: 0.0 - b.b * z, gls: [Gl { x: 0.0, y: 0.0, size: z, gid: g, ink: st.ink }] }
+}
+
+/// A delimiter or root at least `want` points tall, resting on its own lower end.
+priv fn MathFont.tall(mut f: MathFont, c: u32, want: f32, st: St) -> Set needs { Native } {
+    let z = st.size()
+    let g = Native.math_glyph(c)
+    let (v, enough) = f.variant(g, want / z, true, false)
+    if !enough {
+        let (parts, long) = f.build(g, want / z, true)
+        if !parts.is_empty() {
+            let s = Set { asc: long * z }
+            for p in parts {
+                let b = f.gm(p.g)
+                s.gls.push(Gl { x: 0.0, y: (p.at - b.b) * z, size: z, gid: p.g, ink: st.ink })
+                s.w = big(s.w, b.adv * z)
+            }
+            return s
+        }
+    }
+    let s = f.one(v, st)
+    s.raised(s.desc)
+}
+
+/// An arrow, brace or accent `want` points wide, its ink starting at x 0.
+priv fn MathFont.wide(mut f: MathFont, c: u32, want: f32, st: St, under: bool) -> Set needs { Native } {
+    let z = st.size()
+    let g = Native.math_glyph(c)
+    let (v, enough) = f.variant(g, want / z, false, under)
+    let b = f.gm(v)
+    if !under && (!enough || (b.r - b.l) * z < want) {
+        let (parts, long) = f.build(g, want / z, false)
+        if !parts.is_empty() {
+            let s = Set { w: long * z, asc: -1000.0, desc: -1000.0 }
+            for p in parts {
+                let m = f.gm(p.g)
+                s.gls.push(Gl { x: (p.at - m.l) * z, y: 0.0, size: z, gid: p.g, ink: st.ink })
+                s.asc = big(s.asc, m.t * z)
+                s.desc = big(s.desc, 0.0 - m.b * z)
+            }
+            return s
+        }
+    }
+    let s = f.one(v, st)
+    s.gls[0].x = 0.0 - b.l * z
+    s.w = (b.r - b.l) * z
+    s
+}
+
+/// A delimiter `want` points tall, centered on the axis. Character 0 is `\left.`.
+priv fn MathFont.fence(mut f: MathFont, c: u32, want: f32, st: St) -> Set needs { Native } {
+    if c == 0 { return Set { w: st.size() * 0.12 } }
+    let s = f.tall(c, want, st)
+    s.raised(f.c(C_AXIS) * st.size() - s.asc / 2.0)
+}
+
+// ---- Reading
+
+priv fn Tex.at(t: Tex, i: u64) -> u8 { if i < t.s.len() { t.s[i] } else { 0 } }
+
+priv fn Tex.skip(mut t: Tex) {
+    loop {
+        let c = t.at(t.i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { t.i += 1 }
+        else if c == '%' { while t.i < t.s.len() && t.at(t.i) != '\n' { t.i += 1 } }
+        else { break }
+    }
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The command at `i` without its backslash, and where it ends.
+priv fn Tex.command(t: Tex, i: u64) -> (str, u64) {
+    if t.at(i) != '\\' || i + 1 >= t.s.len() { return ("", i) }
+    let e = i + 1
+    while is_letter(t.at(e)) { e += 1 }
+    if e == i + 1 {
+        e += 1
+        while (t.at(e) & 0xC0) == 0x80 { e += 1 }
+    }
+    (std.text.from_utf8_lossy(t.s[i + 1..e]), e)
+}
+
+priv fn Tex.is(t: Tex, name: str) -> bool {
+    let (c, _) = t.command(t.i)
+    c == name
+}
+
+priv fn Tex.fail(mut t: Tex) { t.bad = true; t.i = t.s.len() }
+
+/// The next character, decoded.
+priv fn Tex.scalar(mut t: Tex) -> u32 {
+    let c = t.at(t.i).to_u32()
+    let n: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    let v = if n == 1 { c } else if n == 2 { c & 0x1F } else if n == 3 { c & 0x0F } else { c & 0x07 }
+    for k in 1..n { v = v * 64 + (t.at(t.i + k) & 0x3F).to_u32() }
+    t.i += n
+    v
+}
+
+/// The raw text of a braced argument.
+priv fn Tex.raw(mut t: Tex) -> str {
+    t.skip()
+    if t.at(t.i) != '{' {
+        t.fail()
+        return ""
+    }
+    let a = t.i + 1
+    let deep: u64 = 0
+    while t.i < t.s.len() {
+        let c = t.at(t.i)
+        if c == '\\' { t.i += 1 } else if c == '{' { deep += 1 } else if c == '}' {
+            deep -= 1
+            if deep == 0 { break }
+        }
+        t.i += 1
+    }
+    if t.i >= t.s.len() {
+        t.fail()
+        return ""
+    }
+    t.i += 1
+    std.text.from_utf8_lossy(t.s[a..t.i - 1])
+}
+
+/// The raw text of a `[...]` argument, if one is next.
+priv fn Tex.option(mut t: Tex) -> Option<str> {
+    t.skip()
+    if t.at(t.i) != '[' { return .None }
+    let a = t.i + 1
+    let e = a
+    while e < t.s.len() && t.at(e) != ']' { e += 1 }
+    if e >= t.s.len() { return .None }
+    t.i = e + 1
+    .Some(std.text.from_utf8_lossy(t.s[a..e]))
+}
+
+/// A length such as `1.5em`, in points.
+priv fn Tex.length(mut t: Tex, st: St) -> f32 {
+    t.skip()
+    let braced = t.at(t.i) == '{'
+    if braced { t.i += 1 }
+    t.skip()
+    let sign: f32 = 1.0
+    if t.at(t.i) == '-' { sign = -1.0; t.i += 1 }
+    let v: f32 = 0.0
+    let frac: f32 = 0.0
+    loop {
+        let c = t.at(t.i)
+        if c >= '0' && c <= '9' {
+            if frac > 0.0 { v += (c - '0').to_f32() * frac; frac /= 10.0 } else { v = v * 10.0 + (c - '0').to_f32() }
+        } else if c == '.' { frac = 0.1 } else { break }
+        t.i += 1
+    }
+    t.skip()
+    let a = t.at(t.i)
+    let b = t.at(t.i + 1)
+    t.i += 2
+    let z = st.size()
+    let unit: f32 = if a == 'e' && b == 'm' { z } else if a == 'e' && b == 'x' { z * 0.47 } else if a == 'm' && b == 'u' { z / 18.0 } else if a == 'c' && b == 'm' { z * 2.845 } else if a == 'm' && b == 'm' { z * 0.2845 } else if a == 'p' && b == 't' { z * 0.1 } else { -1.0 }
+    if unit < 0.0 { t.fail() }
+    if braced {
+        t.skip()
+        if t.at(t.i) != '}' { t.fail() } else { t.i += 1 }
+    }
+    v * sign * unit
+}
+
+/// A delimiter after `\left` or `\big`; 0 for the empty one.
+priv fn Tex.delim(mut t: Tex) -> u32 {
+    t.skip()
+    let c = t.at(t.i)
+    if c == '\\' {
+        let (name, e) = t.command(t.i)
+        t.i = e
+        if symbol(name) is .Some(s) { return s.0 }
+        t.fail()
+        return 0
+    }
+    if c == '.' { t.i += 1; return 0 }
+    if c == '<' { t.i += 1; return 0x27E8 }
+    if c == '>' { t.i += 1; return 0x27E9 }
+    if c == '(' || c == ')' || c == '[' || c == ']' || c == '|' || c == '/' { t.i += 1; return c.to_u32() }
+    if c >= 0x80 { return t.scalar() }
+    t.fail()
+    0
+}
+
+/// Whether the row being read ends here.
+priv fn Tex.ends(t: Tex, stop: u8) -> bool {
+    let c = t.at(t.i)
+    if t.i >= t.s.len() || c == '}' || c == '&' || (c == stop && stop != 0) { return true }
+    if c != '\\' { return false }
+    let (n, _) = t.command(t.i)
+    n == "\\" || n == "cr" || n == "right" || n == "middle" || n == "end" || is_over(n)
+}
+
+priv fn is_over(n: str) -> bool { n == "over" || n == "atop" || n == "choose" || n == "brace" || n == "brack" }
+
+// ---- Setting
+
+/// A row of atoms up to `stop`, `&`, `\\` or a closing command.
+fn Tex.row(mut t: Tex, mut f: MathFont, st: St, stop: u8, lead: bool) -> Set needs { Native } {
+    t.deep += 1
+    if t.deep > 60 { t.fail() }
+    let from = t.i
+    let s = t.run(mut f, st, stop, lead)
+    let (n, e) = t.command(t.i)
+    if is_over(n) {
+        // `a \over b` rules the whole group, so what came before is set again, smaller.
+        t.i = from
+        t.top = false
+        t.cuts.clear()
+        let a = t.run(mut f, st.num(), stop, false)
+        t.i = e
+        let b = t.run(mut f, st.den(), stop, false)
+        s = f.stack(a, b, st, n == "over")
+        if n == "choose" { s = f.wrap(s, 0x28, 0x29, st) }
+        if n == "brace" { s = f.wrap(s, 0x7B, 0x7D, st) }
+        if n == "brack" { s = f.wrap(s, 0x5B, 0x5D, st) }
+    }
+    t.deep -= 1
+    s
+}
+
+priv fn Tex.run(mut t: Tex, mut f: MathFont, st0: St, stop: u8, lead: bool) -> Set needs { Native } {
+    let st = st0
+    let top = t.top
+    t.top = false
+    let atoms: Vec<Atom> = []
+    loop {
+        t.skip()
+        if t.ends(stop) { break }
+        if t.at(t.i) == '\\' {
+            let (n, e) = t.command(t.i)
+            let lvl: u32 = if n == "displaystyle" { 0 } else if n == "textstyle" { 1 } else if n == "scriptstyle" { 2 } else if n == "scriptscriptstyle" { 3 } else { 9 }
+            if lvl < 9 {
+                st.lvl = lvl
+                t.i = e
+                continue
+            }
+            let face: u32 = if n == "rm" { F_ROMAN } else if n == "bf" { F_BOLD } else if n == "it" { F_ITALIC } else { 99 }
+            if face < 99 {
+                st.font = face
+                t.i = e
+                continue
+            }
+            if n == "color" {
+                t.i = e
+                st.ink = tex_color(t.raw())
+                if st.ink == 0 { t.fail() }
+                continue
+            }
+            if n == "label" { t.i = e; let _ = t.raw(); continue }
+            if n == "nonumber" || n == "notag" || n == "relax" || n == "allowbreak" || n == "nobreak" { t.i = e; continue }
+            if n == "tag" {
+                t.i = e
+                if t.at(t.i) == '*' { t.i += 1 }
+                let words = "(${t.raw()})"
+                t.tag = .Some(f.words(words, St { font: F_ROMAN, lvl: 1, ..st }))
+                continue
+            }
+        }
+        let a = t.nucleus(mut f, st)
+        a.tight = st.lvl >= 2
+        t.scripts(mut f, mut a, st)
+        a.end = t.i
+        atoms.push(move a)
+        if t.bad { break }
+    }
+    // A binary sign with nothing to join is an ordinary one.
+    let n = atoms.len()
+    let prev: u32 = if lead { A_ORD } else { A_NONE }
+    let last = n
+    for i in 0..n {
+        let k = atoms[i].kind
+        if k == A_SPACE { continue }
+        if k == A_BIN && (prev == A_NONE || prev == A_BIN || prev == A_OP || prev == A_REL || prev == A_OPEN || prev == A_PUNCT) { atoms[i].kind = A_ORD }
+        if last < n && atoms[last].kind == A_BIN && (k == A_REL || k == A_CLOSE || k == A_PUNCT) { atoms[last].kind = A_ORD }
+        prev = atoms[i].kind
+        last = i
+    }
+    if last < n && atoms[last].kind == A_BIN { atoms[last].kind = A_ORD }
+    let out = Set {}
+    let x: f32 = 0.0
+    prev = if lead { A_ORD } else { A_NONE }
+    let mu = St { lvl: 1, ..st0 }.size() / 18.0
+    if st0.lvl >= 2 { mu = st0.size() / 18.0 }
+    for i in 0..n {
+        let a: view Atom = atoms[i]
+        if a.kind != A_SPACE {
+            if prev < A_SPACE {
+                let g = GAPS[prev.to_u64()][a.kind.to_u64()]
+                if g > 0.0 { x += g * mu } else if !a.tight { x -= g * mu }
+            }
+            if top && i > 0 && (prev == A_REL || prev == A_BIN) {
+                let end: view Atom = atoms[i - 1]
+                t.cuts.push(Cut { x, trim: out.w, gls: out.gls.len(), bars: out.bars.len(), src: end.end })
+            }
+            prev = a.kind
+        }
+        out.add(a.set, x, 0.0)
+        x += a.set.w
+        // Slanted letters lean into each other but not into what stands upright.
+        if a.lean > 0.0 && !(i + 1 < n && atoms[i + 1].slant) { x += a.lean }
+        out.w = x
+    }
+    out
+}
+
+/// `{...}` or a single atom.
+fn Tex.arg(mut t: Tex, mut f: MathFont, st: St) -> Set needs { Native } {
+    t.skip()
+    if t.at(t.i) == '{' { return t.group(mut f, st) }
+    if t.ends(0) { t.fail(); return Set {} }
+    let a = t.nucleus(mut f, st)
+    a.set.w += a.lean
+    move a.set
+}
+
+priv fn Tex.group(mut t: Tex, mut f: MathFont, st: St) -> Set needs { Native } {
+    t.i += 1
+    let s = t.row(mut f, st, 0, false)
+    if t.at(t.i) == '}' { t.i += 1 } else { t.fail() }
+    s
+}
+
+/// Text set letter by letter, spaces kept.
+fn MathFont.words(mut f: MathFont, words: str, st: St) -> Set needs { Native } {
+    let s = Set {}
+    let z = st.size()
+    for c in words.chars() {
+        let u: u32 = c
+        if u == 0x20 || u == 0x7E { s.w += z * 0.25; continue }
+        if u == 0x27 { u = 0x2019 }
+        if u == 0x2D && words.len() > 1 { u = 0x2010 }
+        let g = Native.math_glyph(styled(u, st.font))
+        if g == 0 { return Set { w: -1.0 } }
+        let one = f.one(g, st)
+        s.add(one, s.w, 0.0)
+        s.w += one.w
+    }
+    s
+}
+
+/// One character as an atom.
+priv fn MathFont.letter(mut f: MathFont, c: u32, kind: u32, st: St) -> Option<Atom> needs { Native } {
+    let u = styled(c, st.font)
+    let g = Native.math_glyph(u)
+    if g == 0 { return .None }
+    let slant = (u >= 0x1D434 && u < 0x1D49C) || (u >= 0x1D6E2 && u < 0x1D756) || u == 0x210E
+    .Some(Atom { kind, set: f.one(g, st), lean: f.lean(g) * st.size(), gid: g, slant })
+}
+
+/// A sum or integral, centered on the axis and large in display.
+priv fn MathFont.big_op(mut f: MathFont, c: u32, kind: u32, st: St) -> Atom needs { Native } {
+    let g = Native.math_glyph(c)
+    if st.lvl == 0 { g = f.variant(g, 1.8, true, false).0 }
+    let s = f.one(g, st)
+    let up = f.c(C_AXIS) * st.size() - (s.asc - s.desc) / 2.0
+    Atom { kind: A_OP, set: s.raised(up), lean: f.lean(g) * st.size(), lim: if kind == 10 { 1 } else { 0 }, gid: 0 }
+}
+
+/// Adds primes, `_` and `^` to an atom.
+priv fn Tex.scripts(mut t: Tex, mut f: MathFont, mut a: Atom, st: St) needs { Native } {
+    let sub: Option<Set> = .None
+    let sup: Option<Set> = .None
+    let primes: u64 = 0
+    let lim = a.lim == 2 || (a.lim == 1 && st.lvl == 0)
+    loop {
+        t.skip()
+        let c = t.at(t.i)
+        if c == '\'' {
+            t.i += 1
+            primes += 1
+        } else if c == '^' {
+            if sup is .Some(_) { t.fail(); return }
+            t.i += 1
+            t.skip()
+            if t.is("prime") { primes += 1; t.i += 6; continue }
+            sup = .Some(t.arg(mut f, st.sup()))
+        } else if c == '_' {
+            if sub is .Some(_) { t.fail(); return }
+            t.i += 1
+            sub = .Some(t.arg(mut f, st.sub()))
+        } else if t.is("limits") { lim = true; t.i += 7 }
+        else if t.is("nolimits") { lim = false; t.i += 9 }
+        else if t.is("displaylimits") { t.i += 14 }
+        else { break }
+    }
+    if primes == 0 && sup is .None && sub is .None {
+        if a.kind == A_OP && a.lean > 0.0 { a.lean = 0.0 }
+        return
+    }
+    let z = st.size()
+    let base: view Set = a.set
+    let s = Set { w: base.w }
+    if lim && primes == 0 {
+        let w = base.w
+        if sup is .Some(u) { w = big(w, u.w) }
+        if sub is .Some(d) { w = big(w, d.w) }
+        s.add(base, (w - base.w) / 2.0, 0.0)
+        if sup is .Some(u) {
+            let gap = big(f.c(C_UP_GAP) * z, f.c(C_UP_RISE) * z - u.desc)
+            s.add(u, (w - u.w + a.lean) / 2.0, base.asc + gap + u.desc)
+        }
+        if sub is .Some(d) {
+            let gap = big(f.c(C_LOW_GAP) * z, f.c(C_LOW_DROP) * z * 0.6 - d.asc)
+            s.add(d, (w - d.w - a.lean) / 2.0, 0.0 - base.desc - gap - d.asc)
+        }
+        s.w = w
+        a.set = move s
+        a.lean = 0.0
+        return
+    }
+    s.add(base, 0.0, 0.0)
+    // Scripts of an integral hug its slope: the lower one tucks in, the upper one stays at the advance.
+    let op = a.kind == A_OP && a.gid == 0
+    let up_x = base.w + if op { 0.0 } else { a.lean }
+    let low_x = base.w - if op { a.lean } else { 0.0 }
+    let up = f.c(if st.cramp { C_SUP_UP_CRAMPED } else { C_SUP_UP }) * z
+    let down = f.c(C_SUB_DOWN) * z
+    if a.gid == 0 {
+        up = big(up, base.asc - f.c(C_SUP_DROP) * z)
+        down = big(down, base.desc + f.c(C_SUB_DROP) * z)
+    }
+    let end = base.w
+    if primes > 0 {
+        let g = f.one(Native.math_glyph(0x2032), st)
+        let lift = if a.gid == 0 { big(base.asc - g.asc, 0.0) } else { 0.0 }
+        for _ in 0..primes {
+            s.add(g, up_x, lift)
+            up_x += g.w * 0.82
+        }
+        end = up_x + z * 0.03
+    }
+    if sup is .Some(u) { up = big(up, u.desc + f.c(C_SUP_BOTTOM_MIN) * z) }
+    if sub is .Some(d) { down = big(down, d.asc - f.c(C_SUB_TOP_MAX) * z) }
+    if sup is .Some(u) && sub is .Some(d) {
+        let gap = up - u.desc - (d.asc - down)
+        let least = f.c(C_SCRIPT_GAP) * z
+        if gap < least {
+            down += least - gap
+            let lift = f.c(C_SUP_BOTTOM_MAX) * z - (up - u.desc)
+            if lift > 0.0 {
+                up += lift
+                down -= lift
+            }
+        }
+    }
+    if sup is .Some(u) {
+        let k = if a.gid != 0 && primes == 0 { f.corner(a.gid, 0, (up - u.desc) / z) * z } else { 0.0 }
+        s.add(u, up_x + k, up)
+        end = big(end, up_x + k + u.w)
+    }
+    if sub is .Some(d) {
+        let k = if a.gid != 0 { f.corner(a.gid, 2, (d.asc - down) / z) * z } else { 0.0 }
+        s.add(d, low_x + k, 0.0 - down)
+        end = big(end, low_x + k + d.w)
+    }
+    s.w = end + f.c(C_AFTER_SCRIPT) * z
+    a.set = move s
+    a.lean = 0.0
+    a.slant = false
+    a.gid = 0
+}
+
+/// One thing over another, with a bar between them for a fraction.
+fn MathFont.stack(f: MathFont, a: Set, b: Set, st: St, bar: bool) -> Set {
+    let z = st.size()
+    let axis = f.c(C_AXIS) * z
+    let show = st.lvl == 0
+    let step: u64 = if show { 1 } else { 0 }
+    let side = z * 0.12
+    let over = z * 0.05
+    let w = big(a.w, b.w)
+    let s = Set {}
+    if bar {
+        let r = st.rule()
+        let up = big(f.c(C_NUM_UP + step) * z, axis + r / 2.0 + f.c(C_NUM_GAP + step) * z + a.desc)
+        let down = big(f.c(C_DEN_DOWN + step) * z, b.asc + f.c(C_DEN_GAP + step) * z + r / 2.0 - axis)
+        s.add(a, side + over + (w - a.w) / 2.0, up)
+        s.add(b, side + over + (w - b.w) / 2.0, 0.0 - down)
+        s.bars.push(Bar { x: side, y: axis - r / 2.0, w: w + over * 2.0, h: r, tie: 0, ink: st.ink })
+        s.w = w + (side + over) * 2.0
+        return s
+    }
+    let up = f.c(C_STACK_UP + step) * z
+    let down = f.c(C_STACK_DOWN + step) * z
+    let short = f.c(C_STACK_GAP + step) * z - (up - a.desc - b.asc + down)
+    if short > 0.0 {
+        up += short / 2.0
+        down += short / 2.0
+    }
+    s.add(a, (w - a.w) / 2.0, up)
+    s.add(b, (w - b.w) / 2.0, 0.0 - down)
+    s.w = w
+    s
+}
+
+/// Puts delimiters around `s`, tall enough for it.
+fn MathFont.wrap(mut f: MathFont, s: Set, l: u32, r: u32, st: St) -> Set needs { Native } {
+    let z = st.size()
+    let axis = f.c(C_AXIS) * z
+    let half = big(s.asc - axis, s.desc + axis)
+    let want = big(half * 2.0 * 0.901, half * 2.0 - z * 0.45)
+    let out = Set {}
+    let a = f.fence(l, want, st)
+    out.add(a, 0.0, 0.0)
+    out.add(s, a.w, 0.0)
+    out.w = a.w + s.w
+    let b = f.fence(r, want, st)
+    out.add(b, out.w, 0.0)
+    out.w += b.w
+    out
+}
+
+/// `\left ... \middle ... \right`.
+priv fn Tex.fenced(mut t: Tex, mut f: MathFont, st: St) -> Set needs { Native } {
+    let marks: Vec<u32> = [t.delim()]
+    let bodies: Vec<Set> = []
+    loop {
+        bodies.push(t.row(mut f, st, 0, false))
+        let last = t.is("right")
+        if !last && !t.is("middle") { t.fail(); return Set {} }
+        t.i += if last { 6 } else { 7 }
+        marks.push(t.delim())
+        if last { break }
+    }
+    let z = st.size()
+    let axis = f.c(C_AXIS) * z
+    let half: f32 = 0.0
+    for b in bodies { half = big(half, big(b.asc - axis, b.desc + axis)) }
+    let want = big(half * 2.0 * 0.901, half * 2.0 - z * 0.45)
+    let out = Set {}
+    for i in 0..marks.len() {
+        let m = f.fence(marks[i], want, st)
+        out.add(m, out.w, 0.0)
+        out.w += m.w
+        if i < bodies.len() {
+            out.add(bodies[i], out.w, 0.0)
+            out.w += bodies[i].w
+        }
+    }
+    out
+}
+
+priv fn MathFont.root(mut f: MathFont, s: Set, st: St, degree: Option<Set>) -> Set needs { Native } {
+    let z = st.size()
+    let r = f.c(C_ROOT_RULE) * z
+    let gap = f.c(C_ROOT_GAP + if st.lvl == 0 { 1 } else { 0 }) * z
+    let sign = f.tall(0x221A, s.asc + s.desc + gap + r, st)
+    let spare = sign.asc - (s.asc + s.desc + gap + r)
+    if spare > 0.0 { gap += spare / 2.0 }
+    let top = s.asc + gap + r
+    let out = Set {}
+    let x: f32 = 0.0
+    if degree is .Some(d) {
+        let up = top - sign.asc + sign.asc * 0.58 + d.desc
+        x = f.c(C_ROOT_BEFORE) * z + d.w + (f.c(C_ROOT_AFTER) + 0.07) * z
+        let dx = big(0.0 - x, 0.0)
+        x += dx
+        out.add(d, f.c(C_ROOT_BEFORE) * z + dx, up)
+    }
+    let at = out.gls.len()
+    out.add(sign, x, top - sign.asc)
+    // The bar starts inside the sign's own bar and is as thick, so the join does not show.
+    out.bars.push(Bar { x: x + sign.w, y: top - r, w: s.w + z * 0.06, h: r, tie: (at + sign.gls.len()).to_u32(), ink: st.ink })
+    out.add(s, x + sign.w, 0.0)
+    out.asc = big(out.asc, top)
+    out.w = x + sign.w + s.w + z * 0.06
+    out
+}
+
+/// An accent over `s`. `gid` is the letter underneath when there is only one.
+priv fn MathFont.hat(mut f: MathFont, s: Set, gid: u32, c: u32, stretch: bool, st: St) -> Set needs { Native } {
+    let z = st.size()
+    let out = Set { w: s.w }
+    out.add(s, 0.0, 0.0)
+    let lift = s.asc - std.num.min(s.asc, f.c(C_ACCENT_BASE) * z)
+    if stretch && (c == 0x20D7 || c == 0x20D6 || c == 0x20E1 || c == 0x20D1) {
+        let m = f.wide(c, big(s.w, z * 0.5), st, false)
+        out.add(m, (s.w - m.w) / 2.0, lift)
+        return out
+    }
+    let g = Native.math_glyph(c)
+    if stretch { g = f.variant(g, s.w / z, false, true).0 }
+    let b = f.gm(g)
+    let mid = if gid != 0 { f.top_at(gid) ?? f.gm(gid).adv / 2.0 } else { s.w / z / 2.0 }
+    let own = (b.l + b.r) / 2.0
+    let m = f.one(g, st)
+    out.add(m, (mid - own) * z, lift)
+    out
+}
+
+/// Rows and columns of cells, from the `\begin{name}` just read.
+priv fn Tex.grid(mut t: Tex, mut f: MathFont, st: St, name: str) -> Set needs { Native } {
+    let base: str = if name.ends_with("*") { let v: view str = name[..name.len() - 1]; v.to_owned() } else { name.clone() }
+    let l: u32 = 0
+    let r: u32 = 0
+    let cell = St { lvl: std.num.max(st.lvl, 1), ..st }
+    let z = st.size()
+    let gap = z
+    let jot: f32 = 0.0
+    let strut: f32 = 1.0
+    // How columns line up: c, l and r, or a for the right-left pairs of aligned equations.
+    let cols: Vec<u8> = []
+    let lines: Vec<u64> = []
+    let pairs = false
+    let pad: f32 = 0.0
+    if base == "pmatrix" { l = 0x28; r = 0x29; pad = z * 0.18 }
+    else if base == "bmatrix" { l = 0x5B; r = 0x5D; pad = z * 0.14 }
+    else if base == "Bmatrix" { l = 0x7B; r = 0x7D; pad = z * 0.08 }
+    else if base == "vmatrix" { l = 0x7C; r = 0x7C; pad = z * 0.16 }
+    else if base == "Vmatrix" { l = 0x2016; r = 0x2016; pad = z * 0.16 }
+    else if base == "matrix" {}
+    else if base == "smallmatrix" || base == "subarray" { cell.lvl = 2; gap = z * 0.45; strut = 0.72 }
+    else if base == "cases" || base == "dcases" || base == "rcases" {
+        if base == "rcases" { r = 0x7D } else { l = 0x7B }
+        if base == "dcases" { cell.lvl = 0 }
+        cols = ['l', 'l']
+        pad = z * 0.1
+        strut = 1.15
+    }
+    else if base == "array" {
+        for c in t.raw().chars() {
+            let b: u32 = c
+            if b == 'l' || b == 'c' || b == 'r' { cols.push(b.to_u8()) } else if b == '|' { lines.push(cols.len()) } else if b != 0x20 { t.fail() }
+        }
+        pad = z * 0.3
+    }
+    else if base == "aligned" || base == "align" || base == "split" || base == "eqnarray" || base == "alignat" || base == "alignedat" || base == "flalign" {
+        if base == "alignat" || base == "alignedat" { let _ = t.raw() }
+        pairs = base != "eqnarray"
+        if !pairs { cols = ['r', 'c', 'l']; gap = z * 0.28 }
+        cell.lvl = 0
+        jot = z * 0.35
+    }
+    else if base == "gathered" || base == "gather" || base == "multline" || base == "equation" || base == "displaymath" || base == "math" { cell.lvl = 0; jot = z * 0.35 }
+    else { t.fail(); return Set {} }
+    if base != "array" { let _ = t.option() }
+    let rows: Vec<Vec<Set>> = [[]]
+    let above: Vec<bool> = []
+    let below = false
+    loop {
+        let c = rows[rows.len() - 1].len()
+        if c == 0 {
+            t.skip()
+            let ruled = false
+            while t.is("hline") { t.i += 6; ruled = true; t.skip() }
+            above.push(ruled)
+            if t.is("end") && rows.len() > 1 {
+                below = ruled
+                rows.truncate(rows.len() - 1)
+                break
+            }
+        }
+        let s = t.row(mut f, cell, 0, pairs && c % 2 == 1)
+        let row = rows.len() - 1
+        rows[row].push(move s)
+        if t.bad { return Set {} }
+        if t.at(t.i) == '&' { t.i += 1 } else if t.is("\\") || t.is("cr") {
+            t.i += if t.is("cr") { 3 } else { 2 }
+            if t.at(t.i) == '*' { t.i += 1 }
+            let _ = t.option()
+            rows.push([])
+        } else if t.is("end") { break } else { t.fail(); return Set {} }
+    }
+    if !t.is("end") { t.fail(); return Set {} }
+    t.i += 4
+    if t.raw() != name { t.fail(); return Set {} }
+    let n: u64 = 0
+    for q in rows { n = std.num.max(n, q.len()) }
+    let ws: Vec<f32> = std.Vec.filled(n, 0.0)
+    for q in rows { for c in 0..q.len() { ws[c] = big(ws[c], q[c].w) } }
+    // Left edge of each column.
+    let xs: Vec<f32> = []
+    let x = pad
+    for c in 0..n {
+        if c > 0 { x += if pairs { if c % 2 == 0 { z * 2.0 } else { 0.0 } } else { gap } }
+        xs.push(x)
+        x += ws[c]
+    }
+    let body = Set { w: x + pad }
+    let y: f32 = 0.0
+    let ruled: Vec<f32> = []
+    for i in 0..rows.len() {
+        let asc = z * 0.84 * strut
+        let desc = z * 0.36 * strut
+        for s in rows[i] {
+            if s.asc + z * 0.1 > asc { asc = s.asc + z * 0.1 }
+            if s.desc + z * 0.1 > desc { desc = s.desc + z * 0.1 }
+        }
+        if i > 0 { y -= jot }
+        if above[i] { ruled.push(y) }
+        y -= asc
+        for c in 0..rows[i].len() {
+            let s: view Set = rows[i][c]
+            let how: u8 = if pairs { if c % 2 == 0 { 'r' } else { 'l' } } else if c < cols.len() { cols[c] } else { 'c' }
+            let dx = if how == 'l' { 0.0 } else if how == 'r' { ws[c] - s.w } else { (ws[c] - s.w) / 2.0 }
+            body.add(s, xs[c] + dx, y)
+        }
+        y -= desc
+    }
+    if below { ruled.push(y) }
+    let h = 0.0 - y
+    let rule = st.rule()
+    for at in ruled { body.bars.push(Bar { x: 0.0, y: at - rule / 2.0, w: body.w, h: rule, tie: 0, ink: st.ink }) }
+    for c in lines {
+        let at = if c == 0 { 0.0 } else if c >= n { body.w - rule } else { (xs[c] + xs[c - 1] + ws[c - 1]) / 2.0 }
+        body.bars.push(Bar { x: at, y: 0.0 - h, w: rule, h, tie: 0, ink: st.ink })
+    }
+    // The struts at the outer edges are air a delimiter need not cover.
+    let up = f.c(C_AXIS) * z + h / 2.0
+    let mid = Set { w: body.w }
+    mid.add(body, 0.0, up)
+    mid.asc = up
+    mid.desc = h - up
+    if l == 0 && r == 0 { return mid }
+    let out = Set {}
+    let want = big(h * 0.92, z)
+    if l != 0 {
+        let a = f.fence(l, want, st)
+        out.add(a, 0.0, 0.0)
+        out.w = a.w
+    }
+    out.add(mid, out.w, 0.0)
+    out.w += mid.w
+    if r != 0 {
+        let b = f.fence(r, want, st)
+        out.add(b, out.w, 0.0)
+        out.w += b.w
+    }
+    out
+}
+
+/// One atom before its scripts.
+priv fn Tex.nucleus(mut t: Tex, mut f: MathFont, st: St) -> Atom needs { Native } {
+    let c = t.at(t.i)
+    if c == '{' { return Atom { set: t.group(mut f, st) } }
+    // Scripts on nothing.
+    if c == '^' || c == '_' || c == '\'' { return Atom {} }
+    if c == '~' { t.i += 1; return Atom { kind: A_SPACE, set: Set { w: st.size() * 0.25 } } }
+    if c != '\\' {
+        let u = t.scalar()
+        let kind = class_of(u)
+        if u == '-' { u = 0x2212 }
+        if u == '*' { u = 0x2217 }
+        if f.letter(u, kind, st) is .Some(a) { return a }
+        t.fail()
+        return Atom {}
+    }
+    let (n, e) = t.command(t.i)
+    t.i = e
+    if t.named(mut f, st, n) is .Some(a) { return a }
+    if symbol(n) is .Some(s) {
+        let (u, kind) = s
+        if kind > A_INNER { return f.big_op(u, kind, st) }
+        if f.letter(u, kind, st) is .Some(a) { return a }
+    }
+    let op = op_name(n)
+    if op != 0 {
+        let words: str = if n == "limsup" { "lim sup" } else if n == "liminf" { "lim inf" } else if n == "argmax" { "arg max" } else if n == "argmin" { "arg min" } else { n.clone() }
+        return Atom { kind: A_OP, set: f.words(words, St { font: F_ROMAN, ..st }), lim: op - 1, gid: 1_000_000 }
+    }
+    t.fail()
+    Atom {}
+}
+
+priv fn space(w: f32) -> Option<Atom> { .Some(Atom { kind: A_SPACE, set: Set { w } }) }
+
+/// The commands with a shape of their own.
+priv fn Tex.named(mut t: Tex, mut f: MathFont, st: St, n: str) -> Option<Atom> needs { Native } {
+    let z = st.size()
+    // Spaces
+    let mu: f32 = if n == "," || n == "thinspace" { 3.0 } else if n == ":" || n == ">" || n == "medspace" { 4.0 } else if n == ";" || n == "thickspace" { 5.0 }
+        else if n == "!" || n == "negthinspace" { -3.0 } else if n == " " || n == "space" || n == "nobreakspace" { 4.5 } else if n == "quad" { 18.0 } else if n == "qquad" { 36.0 } else if n == "enspace" { 9.0 } else { 0.0 }
+    if mu != 0.0 { return space(z * mu / 18.0) }
+    if n == "hspace" || n == "kern" || n == "mkern" || n == "mskip" || n == "hskip" {
+        if t.at(t.i) == '*' { t.i += 1 }
+        return space(t.length(st))
+    }
+    // Fractions
+    if n == "frac" || n == "dfrac" || n == "tfrac" || n == "cfrac" || n == "binom" || n == "dbinom" || n == "tbinom" {
+        let d = n.starts_with("d") || n == "cfrac"
+        let q = St { lvl: if d { 0 } else if n.starts_with("t") { 1 } else { st.lvl }, ..st }
+        if n == "cfrac" { let _ = t.option() }
+        let a = t.arg(mut f, if n == "cfrac" { q } else { q.num() })
+        let b = t.arg(mut f, if n == "cfrac" { q.tight() } else { q.den() })
+        let bar = !n.ends_with("binom")
+        if n == "cfrac" {
+            a.desc = big(a.desc, z * 0.12)
+            b.asc = big(b.asc, z * 0.78)
+        }
+        let s = f.stack(a, b, q, bar)
+        if !bar { s = f.wrap(s, 0x28, 0x29, q) }
+        return .Some(Atom { set: move s, kind: A_ORD })
+    }
+    if n == "sqrt" {
+        let deg: Option<Set> = .None
+        t.skip()
+        if t.at(t.i) == '[' {
+            t.i += 1
+            deg = .Some(t.row(mut f, St { lvl: 3, ..st }, ']', false))
+            if t.at(t.i) == ']' { t.i += 1 } else { t.fail() }
+        }
+        let s = t.arg(mut f, st.tight())
+        return .Some(Atom { set: f.root(s, st, deg) })
+    }
+    // Delimiters
+    if n == "left" { return .Some(Atom { set: t.fenced(mut f, st), kind: A_INNER }) }
+    let step: f32 = if n.starts_with("bigg") || n.starts_with("Bigg") { if n.starts_with("b") { 2.4 } else { 3.0 } } else if n.starts_with("big") || n.starts_with("Big") { if n.starts_with("b") { 1.2 } else { 1.8 } } else { 0.0 }
+    if step > 0.0 {
+        let cut: u64 = if step > 2.0 { 4 } else { 3 }
+        let tail: view str = n[cut..]
+        if tail.is_empty() || tail == "l" || tail == "r" || tail == "m" {
+            let kind = if tail == "l" { A_OPEN } else if tail == "r" { A_CLOSE } else if tail == "m" { A_REL } else { A_ORD }
+            let c = t.delim()
+            return .Some(Atom { set: f.fence(c, z * step * 0.95, st), kind })
+        }
+    }
+    if n == "begin" {
+        let name = t.raw()
+        return .Some(Atom { set: t.grid(mut f, st, name), kind: A_INNER })
+    }
+    // Text and alphabets
+    let up: u32 = if n == "text" || n == "textrm" || n == "textnormal" || n == "mbox" || n == "hbox" || n == "textup" { F_ROMAN } else if n == "textbf" { F_BOLD } else if n == "textit" || n == "emph" { F_ITALIC } else if n == "texttt" { F_MONO } else if n == "textsf" { F_SANS } else { 99 }
+    if up < 99 {
+        let words = t.raw()
+        let s = Set {}
+        // `$..$` inside text is math again.
+        let at: u64 = 0
+        let math = false
+        for part in words.split("$$") {
+            let q = if math { t.inner(mut f, part, st) } else { f.words(part, St { font: up, ..st }) }
+            if q.w < 0.0 { t.fail(); break }
+            s.add(q, s.w, 0.0)
+            s.w += q.w
+            math = !math
+            at += 1
+        }
+        return .Some(Atom { set: move s })
+    }
+    let face: u32 = if n == "mathrm" || n == "operatorname" { F_ROMAN } else if n == "mathbf" { F_BOLD } else if n == "mathit" || n == "mathnormal" { F_ITALIC } else if n == "mathbb" || n == "Bbb" { F_BB }
+        else if n == "mathcal" || n == "mathscr" || n == "cal" { F_CAL } else if n == "mathfrak" || n == "frak" { F_FRAK } else if n == "mathsf" { F_SANS } else if n == "mathtt" { F_MONO }
+        else if n == "boldsymbol" || n == "bm" || n == "pmb" || n == "mathbfit" { F_BOLD_ITALIC } else { 99 }
+    if face < 99 {
+        let star = n == "operatorname" && t.at(t.i) == '*'
+        if star { t.i += 1 }
+        let s = t.arg(mut f, St { font: face, ..st })
+        if n == "operatorname" { return .Some(Atom { set: move s, kind: A_OP, lim: if star { 1 } else { 0 }, gid: 1_000_000 }) }
+        return .Some(Atom { set: move s, gid: 1_000_000 })
+    }
+    if n == "textcolor" {
+        let ink = tex_color(t.raw())
+        if ink == 0 { t.fail() }
+        return .Some(Atom { set: t.arg(mut f, St { ink, ..st }) })
+    }
+    // Things above and below
+    if accent(n) is .Some(a) {
+        t.skip()
+        let from = t.i
+        let s = t.arg(mut f, st.tight())
+        let gid: u32 = if s.gls.len() == 1 && s.bars.is_empty() { s.gls[0].gid } else { 0 }
+        let _ = from
+        return .Some(Atom { set: f.hat(s, gid, a.0, a.1, st) })
+    }
+    if n == "overline" || n == "underline" {
+        let s = t.arg(mut f, st.tight())
+        let r = st.rule()
+        let gap = f.c(C_OVER_GAP) * z * 0.8
+        let out = Set { w: s.w }
+        out.add(s, 0.0, 0.0)
+        let y = if n == "overline" { s.asc + gap } else { 0.0 - s.desc - gap - r }
+        out.bars.push(Bar { x: 0.0, y, w: s.w, h: r, tie: 0, ink: st.ink })
+        out.asc = big(out.asc, y + r)
+        out.desc = big(out.desc, 0.0 - y)
+        return .Some(Atom { set: move out })
+    }
+    if n == "overbrace" || n == "underbrace" || n == "overbracket" || n == "underbracket" {
+        let s = t.arg(mut f, St { lvl: std.num.min(st.lvl, 1), ..st })
+        let over = n.starts_with("over")
+        let c: u32 = if n == "overbrace" { 0x23DE } else if n == "underbrace" { 0x23DF } else if over { 0x23B4 } else { 0x23B5 }
+        let m = f.wide(c, big(s.w, z * 0.8), st, false)
+        let w = big(s.w, m.w)
+        let out = Set { w }
+        out.add(s, (w - s.w) / 2.0, 0.0)
+        let y = if over { s.asc + z * 0.12 + m.desc } else { 0.0 - s.desc - z * 0.12 - m.asc }
+        out.add(m, (w - m.w) / 2.0, y)
+        return .Some(Atom { set: move out, kind: A_OP, lim: 2 })
+    }
+    if n == "overset" || n == "stackrel" || n == "underset" {
+        let a = t.arg(mut f, if n == "underset" { st.sub() } else { st.sup() })
+        t.skip()
+        let from = t.i
+        let b = t.arg(mut f, st)
+        // The pair is spaced like its base.
+        let kind: u32 = A_REL
+        if n != "stackrel" {
+            let back = t.i
+            t.i = from + if t.at(from) == '{' { 1 } else { 0 }
+            t.skip()
+            kind = A_ORD
+            if t.at(t.i) == '\\' {
+                let (q, _) = t.command(t.i)
+                if symbol(q) is .Some(k) { kind = if k.1 > A_INNER { A_OP } else { k.1 } } else if op_name(q) != 0 { kind = A_OP }
+            } else { kind = class_of(t.at(t.i).to_u32()) }
+            t.i = back
+        }
+        let w = big(a.w, b.w)
+        let out = Set { w }
+        out.add(b, (w - b.w) / 2.0, 0.0)
+        out.add(a, (w - a.w) / 2.0, if n == "underset" { 0.0 - b.desc - z * 0.15 - a.asc } else { b.asc + z * 0.13 + a.desc })
+        return .Some(Atom { set: move out, kind })
+    }
+    if n.starts_with("x") && (n.ends_with("arrow") || n == "xmapsto") {
+        let c: u32 = if n == "xrightarrow" { 0x2192 } else if n == "xleftarrow" { 0x2190 } else if n == "xleftrightarrow" { 0x2194 } else if n == "xRightarrow" { 0x21D2 } else if n == "xLeftarrow" { 0x21D0 } else if n == "xmapsto" { 0x21A6 } else { 0 }
+        if c == 0 { return .None }
+        let low = Set {}
+        t.skip()
+        if t.at(t.i) == '[' {
+            t.i += 1
+            low = t.row(mut f, st.sub(), ']', false)
+            t.i += 1
+        }
+        let a = t.arg(mut f, st.sup())
+        let m = f.wide(c, big(z * 1.3, big(a.w, low.w) + z * 0.7), st, false)
+        let out = Set { w: m.w }
+        out.add(m, 0.0, 0.0)
+        out.add(a, (m.w - a.w) / 2.0, m.asc + z * 0.1 + a.desc)
+        if low.w > 0.0 { out.add(low, (m.w - low.w) / 2.0, 0.0 - m.desc - z * 0.1 - low.asc) }
+        return .Some(Atom { set: move out, kind: A_REL })
+    }
+    if n == "substack" {
+        t.skip()
+        if t.at(t.i) != '{' { return .None }
+        t.i += 1
+        let rows: Vec<Set> = []
+        loop {
+            rows.push(t.row(mut f, st, 0, false))
+            if t.is("\\") { t.i += 2 } else { break }
+        }
+        if t.at(t.i) == '}' { t.i += 1 } else { t.fail() }
+        let w: f32 = 0.0
+        for q in rows { w = big(w, q.w) }
+        let out = Set { w }
+        let y: f32 = 0.0
+        for i in 0..rows.len() {
+            if i > 0 { y -= rows[i].asc + rows[i - 1].desc + z * 0.18 }
+            out.add(rows[i], (w - rows[i].w) / 2.0, y)
+        }
+        return .Some(Atom { set: move out })
+    }
+    if n == "boxed" || n == "fbox" {
+        let s = if n == "fbox" { f.words(t.raw(), St { font: F_ROMAN, ..st }) } else { t.arg(mut f, St { lvl: 0, ..st }) }
+        let r = st.rule()
+        let p = z * 0.34
+        let w = s.w + p * 2.0
+        let out = Set { w }
+        out.add(s, p, 0.0)
+        let lo = 0.0 - s.desc - p
+        let hi = s.asc + p
+        out.bars.push(Bar { x: 0.0, y: lo, w, h: r, tie: 0, ink: st.ink })
+        out.bars.push(Bar { x: 0.0, y: hi - r, w, h: r, tie: 0, ink: st.ink })
+        out.bars.push(Bar { x: 0.0, y: lo, w: r, h: hi - lo, tie: 0, ink: st.ink })
+        out.bars.push(Bar { x: w - r, y: lo, w: r, h: hi - lo, tie: 0, ink: st.ink })
+        out.asc = hi
+        out.desc = 0.0 - lo
+        return .Some(Atom { set: move out })
+    }
+    if n == "phantom" || n == "hphantom" || n == "vphantom" {
+        let s = t.arg(mut f, st)
+        let h = n != "hphantom"
+        return .Some(Atom { set: Set { w: if n == "vphantom" { 0.0 } else { s.w }, asc: if h { s.asc } else { 0.0 }, desc: if h { s.desc } else { 0.0 } } })
+    }
+    if n == "smash" {
+        let s = t.arg(mut f, st)
+        s.asc = 0.0
+        s.desc = 0.0
+        return .Some(Atom { set: move s })
+    }
+    if n == "mathstrut" { return .Some(Atom { set: Set { asc: z * 0.75, desc: z * 0.24 } }) }
+    if n == "not" {
+        t.skip()
+        let a = t.nucleus(mut f, st)
+        let g = Native.math_glyph(0x338)
+        let b = f.gm(g)
+        let m = f.one(g, st)
+        let w = a.set.w
+        a.set.add(m, w / 2.0 - (b.l + b.r) / 2.0 * z, 0.0)
+        return .Some(a)
+    }
+    // Spacing by hand
+    let kind: u32 = if n == "mathord" { A_ORD } else if n == "mathop" { A_OP } else if n == "mathbin" { A_BIN } else if n == "mathrel" { A_REL } else if n == "mathopen" { A_OPEN } else if n == "mathclose" { A_CLOSE } else if n == "mathpunct" { A_PUNCT } else if n == "mathinner" { A_INNER } else { 99 }
+    if kind < 99 { return .Some(Atom { set: t.arg(mut f, st), kind, lim: if kind == A_OP { 1 } else { 0 }, gid: 1_000_000 }) }
+    if n == "bmod" { return .Some(Atom { set: f.words("mod", St { font: F_ROMAN, ..st }), kind: A_BIN }) }
+    if n == "pmod" || n == "pod" || n == "mod" {
+        let words = f.words(if n == "pod" { "(" } else if n == "mod" { "mod " } else { "(mod " }, St { font: F_ROMAN, ..st })
+        let s = t.arg(mut f, st)
+        let out = Set { w: z * if st.lvl == 0 { 1.0 } else { 0.44 } }
+        out.add(words, out.w, 0.0)
+        out.w += words.w + z * 0.08
+        out.add(s, out.w, 0.0)
+        out.w += s.w
+        if n != "mod" {
+            let end = f.words(")", St { font: F_ROMAN, ..st })
+            out.add(end, out.w, 0.0)
+            out.w += end.w
+        }
+        return .Some(Atom { set: move out })
+    }
+    if n == "bra" || n == "ket" || n == "braket" {
+        let s = t.arg(mut f, st)
+        return .Some(Atom { set: f.wrap(s, if n == "ket" { 0x7C } else { 0x27E8 }, if n == "bra" { 0x7C } else { 0x27E9 }, st) })
+    }
+    if n == "dots" {
+        // Low between commas, centered between signs.
+        t.skip()
+        let next: u32 = class_of(t.at(t.i).to_u32())
+        if t.at(t.i) == '\\' {
+            let (q, _) = t.command(t.i)
+            if symbol(q) is .Some(k) { next = k.1 }
+        }
+        return f.letter(if next == A_BIN || next == A_REL { 0x22EF } else { 0x2026 }, A_INNER, st)
+    }
+    .None
+}
+
+/// Math found inside text.
+priv fn Tex.inner(mut t: Tex, mut f: MathFont, src: str, st: St) -> Set needs { Native } {
+    let b: [u8] = src
+    let q = Tex { s: b.to_vec(), deep: t.deep }
+    let s = q.row(mut f, st, 0, false)
+    if q.bad || q.i < q.s.len() { return Set { w: -1.0 } }
+    s
+}
+
+// ---- Outside
+
+/// A formula ready to draw, or nothing when any part of it is not understood.
+/// `em` is the size of the math font; a block is set in display style.
+pub fn typeset(mut f: MathFont, src: str, em: f32, block: bool) -> Option<Set> needs { Native } { 
+    let sets = typeset_cut(mut f, src, em, block, 1.0e9)
+    let r = try sets.remove(0)
+    if r.ok() is .Some(s) { .Some(s) } else { .None }
+}
+
+/// The same, broken after relations and operators into stretches of at least `long` points.
+pub fn typeset_cut(mut f: MathFont, src: str, em: f32, block: bool, long: f32) -> Vec<Set> needs { Native } {
+    let none: Vec<Set> = []
+    f.load()
+    if f.table.is_empty() || src.len() > 8000 || src.trim().is_empty() { return none }
+    let b: [u8] = src
+    let t = Tex { s: b.to_vec(), top: long < 1.0e8 }
+    let st = St { em, lvl: if block { 0 } else { 1 } }
+    let s = t.row(mut f, st, 0, false)
+    if !t.bad && t.i < t.s.len() && (t.at(t.i) == '&' || t.is("\\")) {
+        // Rows without an environment around them.
+        let name = if src.contains("&") { "aligned" } else { "gathered" }
+        let whole = "$src\\end{$name}"
+        let w: [u8] = whole
+        t = Tex { s: w.to_vec() }
+        s = t.grid(mut f, st, name)
+    }
+    if t.bad || t.i < t.s.len() || s.w <= 0.0 || s.gls.is_empty() { return none }
+    if s.w > 8000.0 || s.asc > 4000.0 || s.gls.len() > 6000 { return none }
+    if t.tag is .Some(g) {
+        let x = s.w + em * 2.0
+        s.add(g, x, 0.0)
+        s.w = x + g.w
+    }
+    let out: Vec<Set> = []
+    let cuts: Vec<Cut> = []
+    let x0: f32 = 0.0
+    for c in t.cuts {
+        if c.x - x0 < long || s.w - c.x < em * 1.5 { continue }
+        cuts.push(c)
+        x0 = c.x
+    }
+    cuts.push(Cut { x: s.w, trim: s.w, gls: s.gls.len(), bars: s.bars.len(), src: src.len() })
+    let from = Cut { x: 0.0, trim: 0.0, gls: 0, bars: 0, src: 0 }
+    let blank = Native.math_glyph(0x20)
+    let blank_w = f.blank
+    for c in cuts {
+        let q = Set { w: c.x - from.x, asc: s.asc, desc: s.desc, from: from.src, to: c.src, trim: c.trim - from.x }
+        let bytes: Vec<u8> = []
+        for i in from.gls..c.gls {
+            let g = s.gls[i]
+            // The host cuts ink left of where a text starts, so a glyph reaching back follows spaces.
+            let l = f.gm(g.gid).l
+            let pre = if l < 0.02 { ((0.02 - l) / blank_w).ceil().to_u32() } else { 0 }
+            q.gls.push(Gl { x: g.x - from.x, at: bytes.len().to_u32(), pre, ..g })
+            for _ in 0..pre { push_glyph(mut bytes, blank) }
+            push_glyph(mut bytes, g.gid)
+        }
+        q.text = std.text.from_utf8_lossy(bytes)
+        for i in from.bars..c.bars {
+            let r = s.bars[i]
+            // Rules lie on whole pixels; a root's bar follows its sign, which the host puts on one.
+            let y = if r.tie == 0 { half_px(r.y) } else { half_px(s.gls[(r.tie - 1).to_u64()].y) + r.y - s.gls[(r.tie - 1).to_u64()].y }
+            q.bars.push(Bar { x: r.x - from.x, y, ..r })
+        }
+        out.push(move q)
+        from = c
+    }
+    out
+}
+
+/// The character that draws glyph `g`.
+priv fn push_glyph(mut out: Vec<u8>, g: u32) {
+    let u: u32 = if g < 6400 { 0xE000 + g } else { 0x2800 + g - 6400 }
+    out.push((0xE0 | (u >> 12)).to_u8())
+    out.push((0x80 | ((u >> 6) & 0x3F)).to_u8())
+    out.push((0x80 | (u & 0x3F)).to_u8())
+}
+
+/// Nearest half point.
+pub fn half_px(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - (0.5 - x * 2.0).to_u32().to_f32() / 2.0 } else { (x * 2.0 + 0.5).to_u32().to_f32() / 2.0 }
+}
+
+/// Draws a set formula with its baseline at `base`.
+pub fn paint_set(mut v: ui.View<Msg>, f: MathFont, s: Set, x: f32, base: f32, c: ui.Color) {
+    let at = half_px(base)
+    for r in s.bars {
+        let ink = if r.ink == 0 { c } else { ui.Color.from_rgb(r.ink & 0xFF_FFFF, 1.0) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + r.x, at - r.y - r.h, r.w, r.h), fill: ink, radius: 0.0 })
+    }
+    for g in s.gls {
+        let z = g.size
+        let b = f.boxes[g.gid.to_u64()]
+        let ink = if g.ink == 0 { c } else { ui.Color.from_rgb(g.ink & 0xFF_FFFF, 1.0) }
+        let from = g.at.to_u64()
+        let t: view str = s.text[from..from + 3 * (g.pre + 1).to_u64()]
+        let lead = if g.pre == 0 { 0.0 } else { g.pre.to_f32() * f.blank * z }
+        // The host cuts a glyph at the edge of its box and turns a tall box into a paragraph, so the
+        // box holds the ink, centered on the origin, and tall ones are placed by cap height.
+        let mid = (MATH_ASC - MATH_DESC) / 2.0
+        let half = big(b.t - mid, mid - b.b) * z + 1.5
+        let tall = half * 2.0 > z * 2.1
+        if tall {
+            mid = MATH_CAP / 2.0
+            half = big(b.t - mid, mid - b.b) * z + 1.5
+        }
+        let box = ui.Rect.new(x + g.x - lead, at - g.y - mid * z - half, lead + big(b.r, b.adv) * z + 1.5, half * 2.0)
+        let _ = v.paint_text(t, ui.PaintText { at: box, color: ink, font: ui.Font.sized(z, MATH_FACE), trim_cap: tall })
+    }
+}
+
+// ---- On the page
+
+/// Size of the math font that makes its capitals as tall as those of `face`.
+fn Kit.math_em(mut k: Kit, host: u64, face: u8, size: f32) -> f32 needs { ui.WindowHost } {
+    for (a, r) in k.math.fit { if a == face { return size * r } }
+    let m: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let n = ui.WindowHost.font_metrics(host, 100.0, face.to_u64(), mut m)
+    let r = if n < 4 || m[3] <= 0.0 { 1.0 } else { std.num.clamp(m[3] / 100.0 / MATH_CAP, 0.96, 1.1) }
+    k.math.fit.push((face, r))
+    size * r
+}
+
+/// A formula in a line of text, as `pieces` places it.
+@derive(Copy)
+pub struct Art { pub a: u64, pub b: u64, pub w: f32, pub trim: f32, pub id: u32, pub last: bool }
+
+/// Sets the formulas of `t[a..b]`, found by their style. Those that fail are left as source.
+fn set_inline(mut kit: Kit, lk: Look, base: Base, t: str, a: u64, b: u64, width: f32, mut lay: Lay) -> Vec<Art> needs { ui.WindowHost, Native } {
+    let out: Vec<Art> = []
+    let i = a
+    while i < b {
+        if (kit.flags[i] & (S_MATH | S_MARK | S_OPEN)) != S_MATH { i += 1; continue }
+        let e = i
+        while e < b && (kit.flags[e] & (S_MATH | S_MARK | S_OPEN)) == S_MATH { e += 1 }
+        let from = i
+        i = e
+        if !kit.math.open(lk.host) { return out }
+        let em = kit.math_em(lk.host, base.face, base.size)
+        let src: view str = t[from..e]
+        let sets = typeset_cut(mut kit.math, src, em, false, base.size * 6.0)
+        let wide: f32 = 0.0
+        for s in sets { wide = std.num.max(wide, s.trim) }
+        if wide > width {
+            // Nowhere to break: shrink it, but not past reading.
+            if width / wide < 0.6 { continue }
+            sets = typeset_cut(mut kit.math, src, em * width / wide * 0.99, false, base.size * 6.0)
+        }
+        let n = sets.len()
+        for k in 0..n {
+            let s: view Set = sets[k]
+            out.push(Art { a: from + s.from, b: from + s.to, w: s.w, trim: s.trim, id: (lay.sets.len() + 1 + k).to_u32(), last: k + 1 == n })
+        }
+        for s in move sets { lay.sets.push(move s) }
+    }
+    out
+}
+
+/// Makes room in a finished row for formulas taller than the line. Returns the extra height.
+fn fit_row(mut lay: Lay, r0: u64, y: f32, line_h: f32, base_y: f32) -> f32 {
+    let up: f32 = 0.0
+    let down: f32 = 0.0
+    for k in r0..lay.runs.len() {
+        let id = lay.runs[k].art
+        if id == 0 { continue }
+        let s: view Set = lay.sets[(id - 1).to_u64()]
+        up = std.num.max(up, s.asc + 3.0 - base_y)
+        down = std.num.max(down, s.desc + 3.0 - (line_h - base_y))
+    }
+    up = up.ceil()
+    down = down.ceil()
+    for k in r0..lay.runs.len() { lay.runs[k].top += up }
+    lay.rows[lay.rows.len() - 1].y = y + up
+    up + down
+}
+
+/// Sets the formulas of a table cell to learn their width, and marks them so their source is not measured.
+fn cell_math(mut kit: Kit, lk: Look, face: u8, t: str, a: u64, b: u64, mut f: Vec<u32>) -> f32 needs { ui.WindowHost, Native } {
+    let w: f32 = 0.0
+    let i = a
+    while i < b {
+        if (f[i] & (S_MATH | S_MARK)) != S_MATH { i += 1; continue }
+        let e = i
+        while e < b && (f[e] & (S_MATH | S_MARK)) == S_MATH { e += 1 }
+        if kit.math.open(lk.host) {
+            let em = kit.math_em(lk.host, face, lk.size)
+            if typeset(mut kit.math, t[i..e], em, false) is .Some(s) {
+                w += s.w
+                for k in i..e { f[k] = f[k] | S_MARK }
+            }
+        }
+        i = e
+    }
+    w
+}
+
+/// Puts the cells of a table row on one baseline when a formula pushed one down.
+fn level(mut lay: Lay, firsts: Vec<u64>) {
+    let y: f32 = 0.0
+    for r in firsts { y = std.num.max(y, lay.rows[r].y) }
+    for i in 0..firsts.len() {
+        let end = if i + 1 < firsts.len() { firsts[i + 1] } else { lay.rows.len() }
+        let dy = y - lay.rows[firsts[i]].y
+        if dy <= 0.0 { continue }
+        for r in firsts[i]..end {
+            lay.rows[r].y += dy
+            for k in lay.rows[r].r0.to_u64()..lay.rows[r].r1.to_u64() { lay.runs[k].top += dy }
+        }
+    }
+}
+
+/// x of each offset in `at` inside a run; a formula's source is spread evenly over it.
+fn run_xs(host: u64, t: str, run: Run, at: Vec<u64>) -> Vec<f32> from {} needs { ui.WindowHost } {
+    let a = run.a.to_u64()
+    let b = run.b.to_u64()
+    if run.art != 0 {
+        let out: Vec<f32> = []
+        for k in at { out.push(run.w * k.to_f32() / std.num.max(b - a, 1).to_f32()) }
+        return out
+    }
+    let raw: [u8] = t
+    offsets(host, raw[a..b], run.size, run.face, at)
+}

@@ -1,0 +1,212 @@
+/// TeX command names and the characters they stand for.
+namespace writer
+
+/// Atom classes; 10 is a sum that takes limits, 11 an integral.
+const SYMS: [(str, u32, u32); 433] = [
+    ("#", 0x23, 0), ("$$", 0x24, 0), ("%", 0x25, 0), ("&", 0x26, 0), ("Box", 0x25A1, 0), ("C", 0x2102, 0), ("Complex", 0x2102, 0),
+    ("Delta", 0x394, 0), ("Diamond", 0x25C7, 0), ("Finv", 0x2132, 0), ("Game", 0x2141, 0), ("Gamma", 0x393, 0), ("Im", 0x2111, 0),
+    ("Lambda", 0x39B, 0), ("N", 0x2115, 0), ("Omega", 0x3A9, 0), ("P", 0xB6, 0), ("Phi", 0x3A6, 0), ("Pi", 0x3A0, 0), ("Psi", 0x3A8, 0),
+    ("Q", 0x211A, 0), ("R", 0x211D, 0), ("Re", 0x211C, 0), ("S", 0xA7, 0), ("Sigma", 0x3A3, 0), ("Theta", 0x398, 0), ("Upsilon", 0x3A5, 0),
+    ("Vert", 0x2016, 0), ("Xi", 0x39E, 0), ("Z", 0x2124, 0), ("_", 0x5F, 0), ("aleph", 0x2135, 0), ("alpha", 0x1D6FC, 0),
+    ("angle", 0x2220, 0), ("backprime", 0x2035, 0), ("backslash", 0x5C, 0), ("beta", 0x1D6FD, 0), ("beth", 0x2136, 0),
+    ("bigstar", 0x2605, 0), ("blacksquare", 0x25A0, 0), ("blacktriangle", 0x25B4, 0), ("blacktriangledown", 0x25BE, 0), ("bot", 0x22A5, 0),
+    ("checkmark", 0x2713, 0), ("chi", 0x1D712, 0), ("circledR", 0xAE, 0), ("circledS", 0x24C8, 0), ("clubsuit", 0x2663, 0),
+    ("cnums", 0x2102, 0), ("complement", 0x2201, 0), ("copyright", 0xA9, 0), ("dag", 0x2020, 0), ("daleth", 0x2138, 0), ("ddag", 0x2021, 0),
+    ("degree", 0xB0, 0), ("delta", 0x1D6FF, 0), ("diagdown", 0x2572, 0), ("diagup", 0x2571, 0), ("diamondsuit", 0x2662, 0),
+    ("dotsc", 0x2026, 0), ("dotso", 0x2026, 0), ("ell", 0x2113, 0), ("emptyset", 0x2205, 0), ("epsilon", 0x1D716, 0), ("eta", 0x1D702, 0),
+    ("eth", 0xF0, 0), ("euro", 0x20AC, 0), ("exists", 0x2203, 0), ("flat", 0x266D, 0), ("forall", 0x2200, 0), ("gamma", 0x1D6FE, 0),
+    ("gimel", 0x2137, 0), ("hbar", 0x210F, 0), ("heartsuit", 0x2661, 0), ("hslash", 0x210F, 0), ("imath", 0x1D6A4, 0), ("infty", 0x221E, 0),
+    ("iota", 0x1D704, 0), ("jmath", 0x1D6A5, 0), ("kappa", 0x1D705, 0), ("lambda", 0x1D706, 0), ("ldots", 0x2026, 0), ("lnot", 0xAC, 0),
+    ("lozenge", 0x25CA, 0), ("maltese", 0x2720, 0), ("mathellipsis", 0x2026, 0), ("measuredangle", 0x2221, 0), ("mho", 0x2127, 0),
+    ("mu", 0x1D707, 0), ("nabla", 0x2207, 0), ("natnums", 0x2115, 0), ("natural", 0x266E, 0), ("neg", 0xAC, 0), ("nexists", 0x2204, 0),
+    ("nu", 0x1D708, 0), ("omega", 0x1D714, 0), ("omicron", 0x1D70A, 0), ("partial", 0x2202, 0), ("phi", 0x1D719, 0), ("pi", 0x1D70B, 0),
+    ("pounds", 0xA3, 0), ("prime", 0x2032, 0), ("psi", 0x1D713, 0), ("reals", 0x211D, 0), ("rho", 0x1D70C, 0), ("sharp", 0x266F, 0),
+    ("sigma", 0x1D70E, 0), ("spadesuit", 0x2660, 0), ("sphericalangle", 0x2222, 0), ("square", 0x25A1, 0), ("surd", 0x221A, 0),
+    ("tau", 0x1D70F, 0), ("textellipsis", 0x2026, 0), ("theta", 0x1D703, 0), ("top", 0x22A4, 0), ("triangle", 0x25B3, 0),
+    ("triangledown", 0x25BD, 0), ("upsilon", 0x1D710, 0), ("varepsilon", 0x1D700, 0), ("varkappa", 0x1D718, 0), ("varnothing", 0x2205, 0),
+    ("varphi", 0x1D711, 0), ("varpi", 0x1D71B, 0), ("varrho", 0x1D71A, 0), ("varsigma", 0x1D70D, 0), ("vartheta", 0x1D717, 0),
+    ("vdots", 0x22EE, 0), ("vert", 0x7C, 0), ("wp", 0x2118, 0), ("xi", 0x1D709, 0), ("yen", 0xA5, 0), ("zeta", 0x1D701, 0),
+    ("|", 0x2016, 0), ("Cap", 0x22D2, 2), ("Cup", 0x22D3, 2), ("amalg", 0x2A3F, 2), ("ast", 0x2217, 2), ("barwedge", 0x22BC, 2),
+    ("bigcirc", 0x25EF, 2), ("bigtriangledown", 0x25BD, 2), ("bigtriangleup", 0x25B3, 2), ("boxdot", 0x22A1, 2), ("boxminus", 0x229F, 2),
+    ("boxplus", 0x229E, 2), ("boxtimes", 0x22A0, 2), ("bullet", 0x2219, 2), ("cap", 0x2229, 2), ("cdot", 0x22C5, 2),
+    ("centerdot", 0x22C5, 2), ("circ", 0x2218, 2), ("circledast", 0x229B, 2), ("circledcirc", 0x229A, 2), ("circleddash", 0x229D, 2),
+    ("cup", 0x222A, 2), ("curlyvee", 0x22CE, 2), ("curlywedge", 0x22CF, 2), ("dagger", 0x2020, 2), ("ddagger", 0x2021, 2),
+    ("diamond", 0x22C4, 2), ("div", 0xF7, 2), ("divideontimes", 0x22C7, 2), ("dotplus", 0x2214, 2), ("doublecap", 0x22D2, 2),
+    ("doublecup", 0x22D3, 2), ("intercal", 0x22BA, 2), ("land", 0x2227, 2), ("leftthreetimes", 0x22CB, 2), ("lhd", 0x22B2, 2),
+    ("lor", 0x2228, 2), ("ltimes", 0x22C9, 2), ("mp", 0x2213, 2), ("odot", 0x2299, 2), ("ominus", 0x2296, 2), ("oplus", 0x2295, 2),
+    ("oslash", 0x2298, 2), ("otimes", 0x2297, 2), ("pm", 0xB1, 2), ("rhd", 0x22B3, 2), ("rightthreetimes", 0x22CC, 2),
+    ("rtimes", 0x22CA, 2), ("setminus", 0x2216, 2), ("smallsetminus", 0x2216, 2), ("sqcap", 0x2293, 2), ("sqcup", 0x2294, 2),
+    ("star", 0x22C6, 2), ("times", 0xD7, 2), ("triangleleft", 0x25C3, 2), ("triangleright", 0x25B9, 2), ("unlhd", 0x22B4, 2),
+    ("unrhd", 0x22B5, 2), ("uplus", 0x228E, 2), ("vee", 0x2228, 2), ("veebar", 0x22BB, 2), ("wedge", 0x2227, 2), ("wr", 0x2240, 2),
+    ("Bumpeq", 0x224E, 3), ("Downarrow", 0x21D3, 3), ("Join", 0x22C8, 3), ("Leftarrow", 0x21D0, 3), ("Leftrightarrow", 0x21D4, 3),
+    ("Lleftarrow", 0x21DA, 3), ("Longleftarrow", 0x27F8, 3), ("Longleftrightarrow", 0x27FA, 3), ("Longrightarrow", 0x27F9, 3),
+    ("Lsh", 0x21B0, 3), ("Rightarrow", 0x21D2, 3), ("Rrightarrow", 0x21DB, 3), ("Rsh", 0x21B1, 3), ("Subset", 0x22D0, 3),
+    ("Supset", 0x22D1, 3), ("Uparrow", 0x21D1, 3), ("Updownarrow", 0x21D5, 3), ("Vdash", 0x22A9, 3), ("Vvdash", 0x22AA, 3),
+    ("approx", 0x2248, 3), ("approxeq", 0x224A, 3), ("asymp", 0x224D, 3), ("backsim", 0x223D, 3), ("backsimeq", 0x22CD, 3),
+    ("because", 0x2235, 3), ("between", 0x226C, 3), ("bowtie", 0x22C8, 3), ("bumpeq", 0x224F, 3), ("circeq", 0x2257, 3),
+    ("circlearrowleft", 0x21BA, 3), ("circlearrowright", 0x21BB, 3), ("colon", 0x3A, 3), ("coloneqq", 0x2254, 3), ("cong", 0x2245, 3),
+    ("curlyeqprec", 0x22DE, 3), ("curlyeqsucc", 0x22DF, 3), ("curvearrowleft", 0x21B6, 3), ("curvearrowright", 0x21B7, 3),
+    ("dashleftarrow", 0x21E0, 3), ("dashrightarrow", 0x21E2, 3), ("dashv", 0x22A3, 3), ("doteq", 0x2250, 3), ("doteqdot", 0x2251, 3),
+    ("downarrow", 0x2193, 3), ("downdownarrows", 0x21CA, 3), ("downharpoonleft", 0x21C3, 3), ("downharpoonright", 0x21C2, 3),
+    ("eqcirc", 0x2256, 3), ("eqqcolon", 0x2255, 3), ("equiv", 0x2261, 3), ("fallingdotseq", 0x2252, 3), ("frown", 0x2322, 3),
+    ("ge", 0x2265, 3), ("geq", 0x2265, 3), ("geqq", 0x2267, 3), ("geqslant", 0x2A7E, 3), ("gets", 0x2190, 3), ("gg", 0x226B, 3),
+    ("ggg", 0x22D9, 3), ("gneq", 0x2A88, 3), ("gneqq", 0x2269, 3), ("gtrapprox", 0x2A86, 3), ("gtrless", 0x2277, 3), ("gtrsim", 0x2273, 3),
+    ("hookleftarrow", 0x21A9, 3), ("hookrightarrow", 0x21AA, 3), ("iff", 0x27FA, 3), ("impliedby", 0x27F8, 3), ("implies", 0x27F9, 3),
+    ("in", 0x2208, 3), ("le", 0x2264, 3), ("leadsto", 0x21DD, 3), ("leftarrow", 0x2190, 3), ("leftarrowtail", 0x21A2, 3),
+    ("leftharpoondown", 0x21BD, 3), ("leftharpoonup", 0x21BC, 3), ("leftleftarrows", 0x21C7, 3), ("leftrightarrow", 0x2194, 3),
+    ("leftrightarrows", 0x21C6, 3), ("leftrightharpoons", 0x21CB, 3), ("leq", 0x2264, 3), ("leqq", 0x2266, 3), ("leqslant", 0x2A7D, 3),
+    ("lessapprox", 0x2A85, 3), ("lessgtr", 0x2276, 3), ("lesssim", 0x2272, 3), ("ll", 0x226A, 3), ("lll", 0x22D8, 3), ("lneq", 0x2A87, 3),
+    ("lneqq", 0x2268, 3), ("longleftarrow", 0x27F5, 3), ("longleftrightarrow", 0x27F7, 3), ("longmapsto", 0x27FC, 3),
+    ("longrightarrow", 0x27F6, 3), ("looparrowleft", 0x21AB, 3), ("looparrowright", 0x21AC, 3), ("mapsto", 0x21A6, 3), ("mid", 0x2223, 3),
+    ("models", 0x22A8, 3), ("multimap", 0x22B8, 3), ("nLeftarrow", 0x21CD, 3), ("nLeftrightarrow", 0x21CE, 3), ("nRightarrow", 0x21CF, 3),
+    ("ncong", 0x2247, 3), ("ne", 0x2260, 3), ("nearrow", 0x2197, 3), ("neq", 0x2260, 3), ("ngeq", 0x2271, 3), ("ngtr", 0x226F, 3),
+    ("ni", 0x220B, 3), ("nleftarrow", 0x219A, 3), ("nleftrightarrow", 0x21AE, 3), ("nleq", 0x2270, 3), ("nless", 0x226E, 3),
+    ("nmid", 0x2224, 3), ("notin", 0x2209, 3), ("nparallel", 0x2226, 3), ("nrightarrow", 0x219B, 3), ("nsim", 0x2241, 3),
+    ("nsubseteq", 0x2288, 3), ("nsupseteq", 0x2289, 3), ("ntriangleleft", 0x22EA, 3), ("ntriangleright", 0x22EB, 3), ("nvDash", 0x22AD, 3),
+    ("nvdash", 0x22AC, 3), ("nwarrow", 0x2196, 3), ("owns", 0x220B, 3), ("parallel", 0x2225, 3), ("perp", 0x22A5, 3),
+    ("pitchfork", 0x22D4, 3), ("prec", 0x227A, 3), ("preccurlyeq", 0x227C, 3), ("preceq", 0x2AAF, 3), ("precsim", 0x227E, 3),
+    ("propto", 0x221D, 3), ("restriction", 0x21BE, 3), ("rightarrow", 0x2192, 3), ("rightarrowtail", 0x21A3, 3),
+    ("rightharpoondown", 0x21C1, 3), ("rightharpoonup", 0x21C0, 3), ("rightleftarrows", 0x21C4, 3), ("rightleftharpoons", 0x21CC, 3),
+    ("rightrightarrows", 0x21C9, 3), ("rightsquigarrow", 0x21DD, 3), ("risingdotseq", 0x2253, 3), ("searrow", 0x2198, 3),
+    ("sim", 0x223C, 3), ("simeq", 0x2243, 3), ("smile", 0x2323, 3), ("sqsubset", 0x228F, 3), ("sqsubseteq", 0x2291, 3),
+    ("sqsupset", 0x2290, 3), ("sqsupseteq", 0x2292, 3), ("subset", 0x2282, 3), ("subseteq", 0x2286, 3), ("subsetneq", 0x228A, 3),
+    ("succ", 0x227B, 3), ("succcurlyeq", 0x227D, 3), ("succeq", 0x2AB0, 3), ("succsim", 0x227F, 3), ("supset", 0x2283, 3),
+    ("supseteq", 0x2287, 3), ("supsetneq", 0x228B, 3), ("swarrow", 0x2199, 3), ("therefore", 0x2234, 3), ("thickapprox", 0x2248, 3),
+    ("thicksim", 0x223C, 3), ("to", 0x2192, 3), ("trianglelefteq", 0x22B4, 3), ("triangleq", 0x225C, 3), ("trianglerighteq", 0x22B5, 3),
+    ("twoheadleftarrow", 0x219E, 3), ("twoheadrightarrow", 0x21A0, 3), ("uparrow", 0x2191, 3), ("updownarrow", 0x2195, 3),
+    ("upharpoonleft", 0x21BF, 3), ("upharpoonright", 0x21BE, 3), ("upuparrows", 0x21C8, 3), ("vDash", 0x22A8, 3), ("varpropto", 0x221D, 3),
+    ("vartriangleleft", 0x22B2, 3), ("vartriangleright", 0x22B3, 3), ("vcentcolon", 0x2236, 3), ("vdash", 0x22A2, 3), ("lVert", 0x2016, 4),
+    ("langle", 0x27E8, 4), ("lbrace", 0x7B, 4), ("lbrack", 0x5B, 4), ("lceil", 0x2308, 4), ("lfloor", 0x230A, 4), ("lgroup", 0x27EE, 4),
+    ("llbracket", 0x27E6, 4), ("llcorner", 0x231E, 4), ("lmoustache", 0x23B0, 4), ("lvert", 0x7C, 4), ("ulcorner", 0x231C, 4),
+    ("{", 0x7B, 4), ("lrcorner", 0x231F, 5), ("rVert", 0x2016, 5), ("rangle", 0x27E9, 5), ("rbrace", 0x7D, 5), ("rbrack", 0x5D, 5),
+    ("rceil", 0x2309, 5), ("rfloor", 0x230B, 5), ("rgroup", 0x27EF, 5), ("rmoustache", 0x23B1, 5), ("rrbracket", 0x27E7, 5),
+    ("rvert", 0x7C, 5), ("urcorner", 0x231D, 5), ("}", 0x7D, 5), ("cdotp", 0x22C5, 6), ("ldotp", 0x2E, 6), ("cdots", 0x22EF, 7),
+    ("ddots", 0x22F1, 7), ("dotsb", 0x22EF, 7), ("dotsi", 0x22EF, 7), ("dotsm", 0x22EF, 7), ("iddots", 0x22F0, 7), ("bigcap", 0x22C2, 10),
+    ("bigcup", 0x22C3, 10), ("bigodot", 0x2A00, 10), ("bigoplus", 0x2A01, 10), ("bigotimes", 0x2A02, 10), ("bigsqcup", 0x2A06, 10),
+    ("biguplus", 0x2A04, 10), ("bigvee", 0x22C1, 10), ("bigwedge", 0x22C0, 10), ("coprod", 0x2210, 10), ("prod", 0x220F, 10),
+    ("sum", 0x2211, 10), ("iiint", 0x222D, 11), ("iint", 0x222C, 11), ("int", 0x222B, 11), ("intop", 0x222B, 11), ("oiiint", 0x2230, 11),
+    ("oiint", 0x222F, 11), ("oint", 0x222E, 11), ("smallint", 0x222B, 11)
+]
+
+pub fn symbol(name: str) -> Option<(u32, u32)> {
+    for (n, c, k) in SYMS { if n == name { return .Some((c, k)) } }
+    .None
+}
+
+/// Class of a character typed as itself.
+pub fn class_of(c: u32) -> u32 {
+    if c < 0x80 {
+        let b = c.to_u8()
+        if b == '+' || b == '-' || b == '*' { return A_BIN }
+        if b == '=' || b == '<' || b == '>' || b == ':' { return A_REL }
+        if b == '(' || b == '[' { return A_OPEN }
+        if b == ')' || b == ']' || b == '!' || b == '?' { return A_CLOSE }
+        if b == ',' || b == ';' { return A_PUNCT }
+        return A_ORD
+    }
+    for (_, s, k) in SYMS { if s == c { return if k > A_INNER { A_OP } else { k } } }
+    A_ORD
+}
+
+/// Names set in roman; the second half takes limits below.
+const OPS: str = " arccos arcsin arctan arg cos cosh cot coth csc deg dim exp hom ker lg ln log sec sin sinh tan tanh sgn th ch sh tr rank diag "
+const LIM_OPS: str = " det gcd inf lim liminf limsup max min Pr sup argmax argmin injlim projlim plim "
+
+/// 0 when `name` is no operator, 1 for `\sin` and 2 for `\max`.
+pub fn op_name(name: str) -> u32 {
+    if name.is_empty() { return 0 }
+    let key = " $name "
+    if OPS.contains(key) { 1 } else if LIM_OPS.contains(key) { 2 } else { 0 }
+}
+
+/// Accents: the combining character, and whether it stretches over its base.
+const ACCENTS: [(str, u32, bool); 20] = [
+    ("hat", 0x302, false), ("widehat", 0x302, true), ("tilde", 0x303, false), ("widetilde", 0x303, true),
+    ("bar", 0x304, false), ("vec", 0x20D7, false), ("dot", 0x307, false), ("ddot", 0x308, false),
+    ("dddot", 0x20DB, false), ("ddddot", 0x20DC, false), ("check", 0x30C, false), ("widecheck", 0x30C, true),
+    ("breve", 0x306, false), ("acute", 0x301, false), ("grave", 0x300, false), ("mathring", 0x30A, false),
+    ("overrightarrow", 0x20D7, true), ("overleftarrow", 0x20D6, true), ("overleftrightarrow", 0x20E1, true), ("overrightharpoon", 0x20D1, true)
+]
+
+pub fn accent(name: str) -> Option<(u32, bool)> {
+    for (n, c, w) in ACCENTS { if n == name { return .Some((c, w)) } }
+    .None
+}
+
+/// Letters that Unicode placed outside the math alphabets.
+const HOLES: [(u32, u32); 24] = [
+    (0x1D455, 0x210E), (0x1D49D, 0x212C), (0x1D4A0, 0x2130), (0x1D4A1, 0x2131), (0x1D4A3, 0x210B), (0x1D4A4, 0x2110), (0x1D4A7, 0x2112), (0x1D4A8, 0x2133),
+    (0x1D4AD, 0x211B), (0x1D4BA, 0x212F), (0x1D4BC, 0x210A), (0x1D4C4, 0x2134), (0x1D506, 0x212D), (0x1D50B, 0x210C), (0x1D50C, 0x2111), (0x1D515, 0x211C),
+    (0x1D51D, 0x2128), (0x1D53A, 0x2102), (0x1D53F, 0x210D), (0x1D545, 0x2115), (0x1D547, 0x2119), (0x1D548, 0x211A), (0x1D549, 0x211D), (0x1D551, 0x2124)
+]
+
+/// Alphabets of `\mathbf` and its kin.
+pub const F_MATH: u32 = 0
+pub const F_ROMAN: u32 = 1
+pub const F_BOLD: u32 = 2
+pub const F_ITALIC: u32 = 3
+pub const F_BOLD_ITALIC: u32 = 4
+pub const F_CAL: u32 = 5
+pub const F_FRAK: u32 = 6
+pub const F_BB: u32 = 7
+pub const F_SANS: u32 = 8
+pub const F_MONO: u32 = 9
+
+/// `c` in alphabet `f`.
+pub fn styled(c: u32, f: u32) -> u32 {
+    let upper = c >= 0x41 && c <= 0x5A
+    let lower = c >= 0x61 && c <= 0x7A
+    if upper || lower {
+        let base: u32 = match f {
+            F_ROMAN => return c
+            F_BOLD => 0x1D400
+            F_BOLD_ITALIC => 0x1D468
+            F_CAL => 0x1D49C
+            F_FRAK => 0x1D504
+            F_BB => 0x1D538
+            F_SANS => 0x1D5A0
+            F_MONO => 0x1D670
+            _ => 0x1D434
+        }
+        let m = base + if upper { c - 0x41 } else { c - 0x61 + 26 }
+        for (a, b) in HOLES { if a == m { return b } }
+        return m
+    }
+    if c >= 0x30 && c <= 0x39 {
+        return match f {
+            F_BOLD | F_BOLD_ITALIC => 0x1D7CE + c - 0x30
+            F_BB => 0x1D7D8 + c - 0x30
+            F_SANS => 0x1D7E2 + c - 0x30
+            F_MONO => 0x1D7F6 + c - 0x30
+            _ => c
+        }
+    }
+    // Greek, typed or named: small letters slant, capitals stand.
+    if c >= 0x3B1 && c <= 0x3C9 { return styled(c - 0x3B1 + 0x1D6FC, f) }
+    if c >= 0x1D6FC && c <= 0x1D71B && (f == F_BOLD || f == F_BOLD_ITALIC) { return c + 0x3A }
+    if c >= 0x1D6FC && c <= 0x1D714 && f == F_ROMAN { return c - 0x1D6FC + 0x3B1 }
+    if c >= 0x391 && c <= 0x3A9 && f == F_BOLD { return c - 0x391 + 0x1D6A8 }
+    if c >= 0x391 && c <= 0x3A9 && f == F_BOLD_ITALIC { return c - 0x391 + 0x1D71C }
+    if c >= 0x391 && c <= 0x3A9 && f == F_ITALIC { return c - 0x391 + 0x1D6E2 }
+    c
+}
+
+/// A named or `#rrggbb` color with the top byte set, 0 when unknown.
+pub fn tex_color(name: str) -> u32 {
+    if name.starts_with("#") && name.len() == 7 {
+        let v: u32 = 1
+        for i in 1..7 {
+            let h = hex(name.byte(i))
+            if h > 15 { return 0 }
+            v = v * 16 + h.to_u32()
+        }
+        return v
+    }
+    for (n, c) in COLORS { if n == name { return 0x100_0000 | c } }
+    0
+}
+
+const COLORS: [(str, u32); 14] = [
+    ("red", 0xE5484D), ("blue", 0x3E82F7), ("green", 0x30A46C), ("orange", 0xF76B15), ("purple", 0x8E4EC6), ("violet", 0x6E56CF), ("teal", 0x12A594),
+    ("cyan", 0x00A2C7), ("magenta", 0xD6409F), ("pink", 0xE93D82), ("yellow", 0xE2A336), ("brown", 0xAD7F58), ("gray", 0x8D8D8D), ("grey", 0x8D8D8D)
+]

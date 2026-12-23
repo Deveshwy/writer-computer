@@ -1,0 +1,66 @@
+/// The few macOS calls `pkg/ui` does not cover, from `native/shim.m`.
+namespace writer
+
+pub extern service Native {
+    /// Descriptor that turns readable when `next_event` has something.
+    fn events_fd() -> i32 = "wr_events_fd"
+    /// Next event as a kind byte and a payload; 0 when the queue is empty.
+    fn next_event(mut out: [u8]) -> u64 = "wr_next_event"
+    /// Starts reporting changes under `root`, replacing the previous root.
+    fn watch(root: [u8]) -> i32 = "wr_watch"
+    /// Finds the notes under `root` changed last, and reports them as an event.
+    fn scan(root: [u8]) -> i32 = "wr_scan"
+    /// Copies the start of a file.
+    fn head(path: [u8], mut out: [u8]) -> u64 = "wr_head"
+    fn menus() -> i32 = "wr_menus"
+    /// Gives the window the original's frame.
+    fn dress() -> i32 = "wr_dress"
+    fn has_font(family: [u8]) -> i32 = "wr_has_font"
+    fn is_dark() -> i32 = "wr_is_dark"
+    /// Reduce Transparency is on.
+    fn is_solid() -> i32 = "wr_is_solid"
+    /// Replaces a file in one step, or creates it when `fresh`. Returns its modification time, or
+    /// minus an error number.
+    fn save(path: [u8], data: [u8], fresh: i32) -> i64 = "wr_save"
+    /// A path to the file itself, which survives renames and moves.
+    fn file_id(path: [u8], mut out: [u8]) -> u64 = "wr_file_id"
+    /// The current path of a file from `file_id`; 0 when it was deleted.
+    fn where_is(id: [u8], mut out: [u8]) -> u64 = "wr_where_is"
+    fn alert(title: [u8], error: i64) -> i32 = "wr_alert"
+    fn rename(from: [u8], to: [u8]) -> i32 = "wr_rename"
+    fn trash(path: [u8]) -> i32 = "wr_trash"
+    fn mtime_ns(path: [u8]) -> i64 = "wr_mtime_ns"
+    fn born_ns(path: [u8]) -> i64 = "wr_born_ns"
+    fn is_dir(path: [u8]) -> i32 = "wr_is_dir"
+    fn support_dir(mut out: [u8]) -> u64 = "wr_support_dir"
+    fn resource_dir(mut out: [u8]) -> u64 = "wr_resource_dir"
+    fn speech(text: [u8], mut inks: [u8]) -> i32 = "wr_speech"
+    /// Opens a picture and packs its width and height, no wider than `max_px`; 0 on failure.
+    fn picture_size(path: [u8], max_px: u64) -> u64 = "wr_picture_size"
+    /// Decodes the picture opened last to RGBA of that size.
+    fn picture(w: u64, h: u64, mut out: [u8]) -> i32 = "wr_picture"
+    /// Shows a menu at the pointer; lines are `title<tab>tag`, empty for a separator. A third part checks
+    /// the item. The tag `>` opens a submenu, and a line with the tag `<` ends it.
+    fn popup(items: [u8]) -> i32 = "wr_popup"
+    /// Opens the math font and copies its MATH table; 0 without the font.
+    fn math_table(mut out: [u8]) -> u64 = "wr_math_table"
+    fn math_glyph(cp: u32) -> u32 = "wr_math_glyph"
+    /// Advance, left, bottom, right, top in thousandths of the size.
+    fn math_box(glyph: u32, mut out: [f32]) -> i32 = "wr_math_box"
+    /// Advances of Latin-1 in ems: system regular, medium, semibold, mono.
+    fn text_table(mut out: [f32]) -> u64 = "wr_text_table"
+    /// Draws a diagram's steps into RGBA pixels; 1 when done.
+    fn draw(ops: [f32], text: [u8], w: u64, h: u64, scale: f32, bg: u32, mut out: [u8]) -> i32 = "wr_draw"
+    /// Opens a file in its app, or shows it in the Finder when it could run something. 0 when there is no such file.
+    fn open_path(path: [u8]) -> i32 = "wr_open_path"
+    /// Reads the picture on the clipboard: its kind (1 PNG, 2 JPEG, 3 WebP) in the top byte and its
+    /// size below; 0 when there is none, or text to paste instead.
+    fn clip_picture() -> u64 = "wr_clip_picture"
+    /// Copies the picture read last.
+    fn clip_take(mut out: [u8]) -> i32 = "wr_clip_take"
+    /// A name nothing has yet: the time and four random digits.
+    fn stamp(mut out: [u8]) -> u64 = "wr_stamp"
+    /// Lets files be dropped on the window; they arrive as events.
+    fn take_drops() -> i32 = "wr_take_drops"
+    fn copy_html(html: [u8], text: [u8]) -> i32 = "wr_copy_html"
+}

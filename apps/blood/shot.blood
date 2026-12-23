@@ -1,0 +1,91 @@
+/// Drives the app without a window and saves pictures of it: `--shot OUT.png W H FILE [STEP...]`.
+/// A step is a command tag, `type:TEXT`, `key:NAME`, `wheel:N`, `line:N`, or a move of the mouse in
+/// the editor: `click:X,Y`, `down:X,Y`, `drag:X,Y`, `up`, `hover:X,Y`. `move:X,Y` and `tap:X,Y` go
+/// through the window instead, from its top left corner, and reach whatever is there.
+/// `carry:N` picks up tree row N and `over:Y` drags it to that height; `native` takes in system events.
+namespace writer
+
+pub fn shot(args: Vec<str>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_fonts(all_fonts())
+    r.set_idle_wait_ms(16)
+    let a = App {}
+    // Several paths, set apart by commas, open as tabs.
+    let paths: Vec<str> = []
+    for p in args[4].split(",") { paths.push(p.clone()) }
+    a.load(paths)
+    a.w = (std.num.parse_u64(args[2]) ?? 1100).to_f32()
+    a.h = (std.num.parse_u64(args[3]) ?? 760).to_f32()
+    let i: u64 = 5
+    let turns: u64 = 0
+    loop {
+        let on = r.next(mut a, |a, mut sh| shell(a, -1, mut sh), |_, a, mut v| draw(a, mut v), |mut a, move m, mut cmds| a.update(move m, mut cmds))
+        if !on { break }
+        turns += 1
+        if turns == 1 {
+            let h = r.window_handle(ui.app.MAIN)
+            let _ = r.send(mut a, ui.app.MAIN, .Start(h), |mut a, move m, mut cmds| a.update(move m, mut cmds))
+            continue
+        }
+        // The last picture waits for transitions to end.
+        if turns < (if i >= args.len() { 45 } else { 4 }) { continue }
+        a.focused = true
+        if i >= args.len() {
+            let path = args[1].clone()
+            let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.screenshot(path) } }
+            break
+        }
+        a.focused = true
+        a.typing_here = true
+        let s = args[i].clone()
+        i += 1
+        turns = 1
+        let from = if s.contains(":") { (s.find_from(":", 0) ?? 0) + 1 } else { s.len() }
+        let rest: view str = s[from..]
+        let arg = rest.to_owned()
+        if s == "conflict" {
+            a.notes[a.cur].conflict = true
+            continue
+        }
+        if s.starts_with("move:") || s.starts_with("tap:") {
+            let (x, y) = ((xy(arg).0 * 16.0).to_i64(), (xy(arg).1 * 16.0).to_i64())
+            let h = r.window_handle(ui.app.MAIN)
+            let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0, x, y)
+            if s.starts_with("tap:") {
+                let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0, x, y)
+                let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0, x, y)
+            }
+            continue
+        }
+        let m: Msg = if s.starts_with("type:") { .Text(arg) }
+            else if s.starts_with("slide:") { .Slide { x: 500.0, y: (std.num.parse_u64(arg) ?? 0).to_f32(), dx: 120.0, dy: 0.0 } }
+            else if s.starts_with("wheel:") { .Wheel((std.num.parse_u64(arg) ?? 0).to_f32()) }
+            else if s.starts_with("row:") { .Row(std.num.parse_u64(arg) ?? 0) }
+            else if s.starts_with("lead:") { .Lead(std.num.parse_u64(arg) ?? 0) }
+            else if s.starts_with("carry:") { .Carry { row: std.num.parse_u64(arg) ?? 0, phase: 0, x: 60.0, y: 0.0 } }
+            else if s.starts_with("over:") { .Carry { row: 0, phase: 1, x: 80.0, y: (std.num.parse_u64(arg) ?? 0).to_f32() } }
+            else if s == "native" { .Native }
+            else if s.starts_with("line:") { .Jump(std.num.parse_u64(arg) ?? 0) }
+            else if s.starts_with("key:") { .Key { key: key_named(arg), mods: ui.Mods {} } }
+            else if s.starts_with("cmd:") { .Key { key: .Char(arg.byte(0).to_u32()), mods: ui.Mods { cmd: true, shift: arg.len() > 1 } } }
+            else if s.starts_with("click:") || s.starts_with("down:") { .Down { x: xy(arg).0, y: xy(arg).1, clicks: 1, mods: ui.Mods {} } }
+            else if s.starts_with("drag:") { .Drag { x: xy(arg).0, y: xy(arg).1 } }
+            else if s.starts_with("hover:") { .Over(a.over_at(xy(arg).0, xy(arg).1)) }
+            else if s == "up" { .Up }
+            else if s.starts_with("shift:") { .Key { key: key_named(arg), mods: ui.Mods { shift: true } } }
+            else { .Run(s.clone()) }
+        let _ = r.send(mut a, ui.app.MAIN, m, |mut a, move m, mut cmds| a.update(move m, mut cmds))
+        if s.starts_with("click:") { let _ = r.send(mut a, ui.app.MAIN, .Up, |mut a, move m, mut cmds| a.update(move m, mut cmds)) }
+    }
+}
+
+priv fn xy(s: str) -> (f32, f32) {
+    let k = std.bytes.find_byte(s, 0, s.len(), ',')
+    let y: view str = s[std.num.min(k + 1, s.len())..]
+    ((std.num.parse_u64(s[..k]) ?? 0).to_f32(), (std.num.parse_u64(y) ?? 0).to_f32())
+}
+
+priv fn key_named(s: str) -> ui.KeyIn {
+    if s == "left" { .Left } else if s == "right" { .Right } else if s == "up" { .Up } else if s == "down" { .Down } else if s == "enter" { .Enter } else if s == "tab" { .Tab } else if s == "back" { .Backspace } else if s == "end" { .End } else { .Home }
+}

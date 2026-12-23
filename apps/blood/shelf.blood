@@ -1,0 +1,579 @@
+/// The sidebar above and around the folder tree: pinned and recent notes, order, dragging and menus.
+namespace writer
+
+@derive(Copy, Eq)
+pub enum LeadKind { Head, File, More }
+
+/// A row above the tree.
+pub struct Lead {
+    pub kind: LeadKind
+    /// Which section it belongs to: pinned, recents, everything.
+    pub part: u64
+    pub label: str
+    pub path: str = ""
+}
+
+/// A row being dragged.
+pub struct Carry {
+    /// Its row in the tree.
+    pub row: u64 = 0
+    pub path: str = ""
+    pub label: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// It moved far enough to be a drag and not a click.
+    pub on: bool = false
+    /// The folder it would land in, or empty, and the tree rows that show it.
+    pub into: str = ""
+    pub lo: u64 = 0
+    pub hi: u64 = 0
+}
+
+pub struct Shelf {
+    pub lead: Vec<Lead> = []
+    /// `lead` has to be made again.
+    pub stale: bool = true
+    /// Pages of pinned and recent notes shown.
+    pub pins: u64 = 1
+    pub recents: u64 = 1
+    pub carry: Carry = Carry {}
+    /// The tab under the pointer, or none.
+    pub over: u64 = std.u64.MAX
+    /// What the last context menu was opened on: a path, or the key of a note.
+    pub menu: str = ""
+    pub menu_tab: u64 = 0
+}
+
+const PIN_PAGE: u64 = 6
+const RECENT_PAGE: u64 = 4
+/// Recents are of no use in a folder with fewer notes.
+const RECENT_MIN: u64 = 10
+const SECTIONS: [str; 3] = ["Pinned", "Recents", "Everything"]
+/// A press becomes a drag after this many points.
+const CARRY_FROM: f32 = 4.0
+
+fn App.folded(a: App, part: u64) -> bool { (a.cfg.folded >> part) & 1 == 1 }
+
+/// Tree rows that show: none while their section is closed.
+pub fn App.tree_rows(a: App) -> u64 { if !a.shelf.lead.is_empty() && a.folded(2) { 0 } else { a.tree.rows.len() } }
+pub fn App.side_rows(a: App) -> u64 { a.shelf.lead.len() + a.tree_rows() }
+fn App.side_room(a: App) -> f32 { std.num.max(a.h - SIDE_TOP - INSET, 0.0) }
+
+fn App.side_to(mut a: App, y: f32) { a.tree.scroll = std.num.clamp(y, 0.0, std.num.max(a.side_rows().to_f32() * ROW_H - a.side_room(), 0.0)) }
+
+fn App.in_root(a: App, p: str) -> bool { !a.tree.root.is_empty() && p.starts_with("${a.tree.root}/") }
+
+/// Makes the rows above the tree again.
+fn App.shelve(mut a: App) needs { Native } {
+    let was = a.shelf.lead.len()
+    let out: Vec<Lead> = []
+    if !a.tree.root.is_empty() {
+        let pins: Vec<str> = []
+        for p in a.cfg.pins.clone() { if a.in_root(p) && Native.mtime_ns(p) != 0 { pins.push(p.clone()) } }
+        a.add_section(mut out, 0, pins, a.shelf.pins * PIN_PAGE)
+        if a.cfg.recents && a.cfg.count >= RECENT_MIN {
+            let late: Vec<str> = []
+            for p in a.cfg.latest.clone() { if a.in_root(p) && !a.cfg.pins.contains(p) { late.push(p.clone()) } }
+            a.add_section(mut out, 1, late, a.shelf.recents * RECENT_PAGE)
+        }
+        out.push(Lead { kind: .Head, part: 2, label: SECTIONS[2].clone() })
+    }
+    let now = out.len()
+    a.shelf.lead = move out
+    a.shelf.stale = false
+    // The tree stays where it is when it is what shows.
+    if a.tree.scroll > was.to_f32() * ROW_H { a.side_to(a.tree.scroll + (now.to_f32() - was.to_f32()) * ROW_H) }
+}
+
+fn App.add_section(mut a: App, mut out: Vec<Lead>, part: u64, all: Vec<str>, most: u64) needs { Native } {
+    if all.is_empty() { return }
+    out.push(Lead { kind: .Head, part, label: SECTIONS[part].clone() })
+    if a.folded(part) { return }
+    for i in 0..std.num.min(all.len(), most) { out.push(Lead { kind: .File, part, label: a.tree.label_of(all[i]), path: all[i].clone() }) }
+    if all.len() > most { out.push(Lead { kind: .More, part, label: "Show More" }) }
+}
+
+/// Reads titles of the rows in view, so drawing never touches a file.
+fn App.dress(mut a: App) needs { std.sys.Fs, Native } {
+    if a.tree.sort != a.cfg.sort || a.tree.mixed != a.cfg.mixed || a.tree.titled != a.cfg.titles {
+        a.tree.sort = a.cfg.sort
+        a.tree.mixed = a.cfg.mixed
+        a.tree.titled = a.cfg.titles
+        for i in 0..a.notes.len() { a.notes[i].title_rev = std.u64.MAX }
+        a.tree.refresh()
+        a.shelf.stale = true
+    }
+    for i in 0..a.notes.len() { a.entitle(i) }
+    if a.shelf.stale { a.shelve() }
+    if !a.cfg.sidebar { return }
+    a.side_to(a.tree.scroll)
+    let (first, end) = a.side_span()
+    let n = a.shelf.lead.len()
+    for k in first..end {
+        if k < n || !a.tree.rows[k - n].label.is_empty() { continue }
+        let p = a.tree.rows[k - n].path.clone()
+        a.tree.rows[k - n].label = a.tree.label_of(p)
+    }
+}
+
+/// Rows in view, the dragged one always among them: a drag ends when its row goes.
+pub fn App.side_span(a: App) -> (u64, u64) {
+    let all = a.side_rows()
+    let first = std.num.min((a.tree.scroll / ROW_H).to_u64(), all)
+    let end = std.num.min(first + (a.side_room() / ROW_H).to_u64() + 2, all)
+    if a.shelf.carry.path.is_empty() { return (first, end) }
+    let k = std.num.min(a.shelf.lead.len() + a.shelf.carry.row, all)
+    if k < first && first - k < 400 { return (k, end) }
+    if k >= end && k - end < 400 { return (first, std.num.min(k + 1, all)) }
+    (first, end)
+}
+
+/// A click on row `i` above the tree.
+fn App.pick_lead(mut a: App, i: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Native } {
+    if i >= a.shelf.lead.len() { return }
+    let part = a.shelf.lead[i].part
+    match a.shelf.lead[i].kind {
+        .Head => { a.cfg.folded = a.cfg.folded ^ (1 << part) }
+        .More => { if part == 0 { a.shelf.pins += 1 } else { a.shelf.recents += 1 } }
+        .File => {
+            let p = a.shelf.lead[i].path.clone()
+            a.open_note(p, false)
+        }
+    }
+    a.shelf.stale = true
+    cmds.focus(ED_NODE())
+}
+
+fn App.pick_row(mut a: App, i: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Native } {
+    if i >= a.tree.rows.len() { return }
+    if a.tree.rows[i].dir { a.tree.toggle(i) } else {
+        let p = a.tree.rows[i].path.clone()
+        a.open_note(p, false)
+    }
+    cmds.focus(ED_NODE())
+}
+
+// ---- Dragging
+
+/// Follows a press on tree row `i`: 0 down, 1 moved, 2 up, 3 given up.
+fn App.carried(mut a: App, i: u64, phase: u64, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Native } {
+    if phase == 0 {
+        if i < a.tree.rows.len() { a.shelf.carry = Carry { row: i, path: a.tree.rows[i].path.clone(), label: a.tree.rows[i].label.clone(), x, y } }
+        return
+    }
+    if a.shelf.carry.path.is_empty() { return }
+    if phase == 1 {
+        let dx = x - a.shelf.carry.x
+        let dy = y - a.shelf.carry.y
+        if !a.shelf.carry.on && dx * dx + dy * dy < CARRY_FROM * CARRY_FROM { return }
+        a.shelf.carry.on = true
+        a.shelf.carry.x = x
+        a.shelf.carry.y = y
+        a.aim_drop()
+        return
+    }
+    let c = std.mem.replace(mut a.shelf.carry, Carry {})
+    if phase == 2 {
+        if !c.on { a.pick_row(i, mut cmds) } else if !c.into.is_empty() { let _ = a.move_into(c.path, c.into) }
+    }
+}
+
+/// Finds the folder under the dragged row and the rows that light up for it.
+fn App.aim_drop(mut a: App) {
+    let x = a.shelf.carry.x
+    let y = a.shelf.carry.y
+    let from = a.shelf.carry.path.clone()
+    a.shelf.carry.into = ""
+    if x < 0.0 || x > a.side() || y < SIDE_TOP || y > a.h - INSET { return }
+    let k = ((y - SIDE_TOP + a.tree.scroll) / ROW_H).to_u64()
+    let n = a.shelf.lead.len()
+    // The head right above the tree stands for the whole folder.
+    if k + 1 < n { return }
+    let r = if k < n { std.u64.MAX } else { k - n }
+    let into = a.tree.root.clone()
+    let lo: u64 = 0
+    let hi = a.tree_rows()
+    if r < hi {
+        let d = if a.tree.rows[r].dir { a.tree.rows[r].path.clone() } else { dir_name(a.tree.rows[r].path) }
+        for j in 0..hi {
+            if a.tree.rows[j].path != d { continue }
+            into = d.clone()
+            lo = j
+            let e = j + 1
+            while e < hi && a.tree.rows[e].depth > a.tree.rows[j].depth { e += 1 }
+            hi = e
+            break
+        }
+    }
+    if into == from || into.starts_with("$from/") || into == dir_name(from) { return }
+    a.shelf.carry.into = into
+    a.shelf.carry.lo = lo
+    a.shelf.carry.hi = hi
+}
+
+/// Near the top or bottom of the list, dragging scrolls it.
+pub fn App.carry_pull(a: App) -> f32 {
+    if !a.shelf.carry.on || a.shelf.carry.x > a.side() { return 0.0 }
+    let y = a.shelf.carry.y
+    if y < SIDE_TOP + DRAG_EDGE { -8.0 } else if y > a.h - INSET - DRAG_EDGE { 8.0 } else { 0.0 }
+}
+
+/// Moves a file or folder into a folder. Open notes go with it.
+pub fn App.move_into(mut a: App, from: str, dir: str) -> bool needs { std.sys.Fs, Native } {
+    let name = base_name(from)
+    let to: str = "$dir/$name"
+    if to == from || dir == from || dir.starts_with("$from/") { return false }
+    if Native.mtime_ns(to) != 0 {
+        a.warn("“$name” already exists in “${base_name(dir)}”", 0)
+        return false
+    }
+    if Native.rename(from, to) != 1 {
+        a.warn("“${title_of(from)}” can’t be moved to “${base_name(dir)}”", 0)
+        return false
+    }
+    a.moved(from, to)
+    a.tree.refresh()
+    a.open_folder(dir)
+    true
+}
+
+/// Opens the folder at `dir` in the tree, and the ones above it.
+fn App.open_folder(mut a: App, dir: str) needs { std.sys.Fs, Native } { a.tree.reveal("$dir/.") }
+
+// ---- Files
+
+/// Gives a file or folder the name that was typed. False when the prompt has to stay.
+fn App.rename_to(mut a: App, path: str, typed: str) -> bool needs { std.sys.Fs, Native } {
+    let name = clean_name(typed)
+    if name.is_empty() { return true }
+    if Native.is_dir(path) != 1 && !is_note(name) {
+        let base = base_name(path)
+        let ext: view str = base[title_of(path).len()..]
+        name.push(ext)
+    }
+    let to: str = "${dir_name(path)}/$name"
+    if to == path { return true }
+    if Native.mtime_ns(to) != 0 && file_of(to) != file_of(path) {
+        a.warn("“$name” already exists", 0)
+        return false
+    }
+    if Native.rename(path, to) != 1 {
+        a.warn("“${title_of(path)}” can’t be renamed to “$name”", 0)
+        return false
+    }
+    a.moved(path, to)
+    a.tree.refresh()
+    true
+}
+
+/// Makes a folder in `dir`. False when the prompt has to stay.
+fn App.make_folder(mut a: App, dir: str, typed: str) -> bool needs { std.sys.Fs, Native } {
+    let name = clean_name(typed)
+    if name.is_empty() { return true }
+    let to: str = "$dir/$name"
+    if Native.mtime_ns(to) != 0 {
+        a.warn("“$name” already exists", 0)
+        return false
+    }
+    let made = try std.sys.Fs.make_dir_all(to)
+    if made.ok() is .None {
+        a.warn("“$name” can’t be made", 0)
+        return false
+    }
+    a.tree.refresh()
+    a.open_folder(dir)
+    true
+}
+
+/// Copies a note, as it reads now, to a new file beside it and opens that.
+pub fn App.duplicate(mut a: App, path: str) needs { std.sys.Fs, Native } {
+    if path.is_empty() || Native.is_dir(path) == 1 { return }
+    let data: Vec<u8> = []
+    let have = false
+    for i in 0..a.notes.len() {
+        if a.notes[i].path != path { continue }
+        let t = encode_file(a.notes[i].ed.doc.to_text())
+        data = t[0..t.len()].to_vec()
+        have = true
+    }
+    if !have {
+        let raw = try std.sys.Fs.read(path)
+        if raw.ok() is .Some(b) { data = b } else {
+            a.warn("“${title_of(path)}” can’t be opened", 0)
+            return
+        }
+    }
+    let stem = title_of(path)
+    let base = base_name(path)
+    let ext: view str = base[stem.len()..]
+    for n in 1..1000 {
+        let to: str = if n == 1 { "${dir_name(path)}/$stem copy$ext" } else { "${dir_name(path)}/$stem copy $n$ext" }
+        let at = Native.save(to, data, 1)
+        if at == 0 - EEXIST { continue }
+        if at <= 0 { a.warn("“$stem” can’t be duplicated", 0 - at) } else {
+            a.tree.refresh()
+            a.tree.indexed = false
+            a.open_note(to, true)
+        }
+        return
+    }
+}
+
+// ---- Commands
+
+/// The tab a command is for: the one under the menu, or the open one.
+fn App.aim(a: App) -> u64 {
+    if a.menu_tab != 0 { for i in 0..a.notes.len() { if a.notes[i].key == a.menu_tab { return i } } }
+    a.cur
+}
+
+/// Closes every tab, or every one but `keep`. Notes that cannot be saved stay.
+fn App.close_all(mut a: App, keep: u64) needs { std.sys.Fs, Native } {
+    let keys: Vec<u64> = []
+    for n in a.notes { if n.key != keep { keys.push(n.key) } }
+    for k in keys { for i in 0..a.notes.len() { if a.notes[i].key == k {
+        a.close_tab(i)
+        break
+    } } }
+    for i in 0..a.notes.len() { if a.notes[i].key == keep { a.cur = i } }
+}
+
+fn App.close_folder(mut a: App) needs { std.sys.Fs, Native } {
+    a.tree.open("")
+    a.cfg.root = ""
+    a.cfg.latest = []
+    a.cfg.count = 0
+    a.shelf.stale = true
+    let _ = Native.watch("")
+}
+
+/// Commands on files and the sidebar. False when `tag` is not one.
+fn App.run_file(mut a: App, tag: str, mut cmds: ui.Cmds<Msg>) -> bool needs { ui.WindowHost, std.sys.Fs, Native } {
+    let t = a.target()
+    if tag == "opentab" { if !t.is_empty() { a.open_note(t, true) } }
+    else if tag == "openhere" { if !t.is_empty() { a.open_note(t, false) } }
+    else if tag == "duplicate" { a.duplicate(t) }
+    else if tag == "pin" {
+        if !t.is_empty() {
+            let had = a.cfg.pins.contains(t)
+            let pins: Vec<str> = if had { [] } else { [t.clone()] }
+            for p in a.cfg.pins { if p != t { pins.push(p.clone()) } }
+            a.cfg.pins = move pins
+            a.shelf.stale = true
+        }
+    }
+    else if tag == "copypath" { if !t.is_empty() { let _ = ui.WindowHost.clipboard_write(a.host, t) } }
+    else if tag == "copyrel" {
+        if !t.is_empty() {
+            let from = if a.in_root(t) { a.tree.root.len() + 1 } else { 0 }
+            let _ = ui.WindowHost.clipboard_write(a.host, t[from..])
+        }
+    }
+    else if tag == "closeothers" { a.close_all(a.notes[a.aim()].key) }
+    else if tag == "closeall" { a.close_all(0) }
+    else if tag == "closefolder" { a.close_folder() }
+    else if tag == "unveil" { a.unveil(t) }
+    else if tag == "folders" { a.folder_menu() }
+    else if tag.starts_with("root:") { if Native.is_dir(tag[5..]) == 1 { a.set_root(tag[5..].clone()) } }
+    else if tag == "sortdirs" { a.cfg.mixed = !a.cfg.mixed }
+    else if tag.starts_with("sort") && tag.len() == 5 { a.cfg.sort = std.num.parse_u64(tag[4..]) ?? 0 }
+    else if tag == "titles" { a.cfg.titles = !a.cfg.titles }
+    else if tag == "recents" {
+        a.cfg.recents = !a.cfg.recents
+        a.shelf.stale = true
+    }
+    else { return false }
+    true
+}
+
+/// Shows a file in the sidebar, opening what hides it.
+fn App.unveil(mut a: App, path: str) needs { std.sys.Fs, Native } {
+    if !a.in_root(path) { return }
+    a.cfg.sidebar = true
+    a.cfg.folded = a.cfg.folded & 3
+    a.tree.reveal(path)
+    if a.shelf.stale { a.shelve() }
+    for i in 0..a.tree.rows.len() {
+        if a.tree.rows[i].path != path { continue }
+        let y = (a.shelf.lead.len() + i).to_f32() * ROW_H
+        if y < a.tree.scroll || y + ROW_H > a.tree.scroll + a.side_room() { a.side_to(y - a.side_room() / 2.0) }
+    }
+}
+
+// ---- Menus
+
+fn on_off(o: bool) -> str { if o { "\tx" } else { "" } }
+
+pub const SORTS: [str; 6] = ["Name, A to Z", "Name, Z to A", "Modified, New to Old", "Modified, Old to New", "Created, New to Old", "Created, Old to New"]
+
+/// Shows the choices of a preference, or what the footer can count.
+fn App.ask(a: App, tag: str) needs { Native } {
+    let c: view Config = a.cfg
+    let m: Vec<(str, str, bool)> = if tag == "ask:theme" { [("System", "mode0", c.mode == .System), ("Light", "mode1", c.mode == .Light), ("Dark", "mode2", c.mode == .Dark)] }
+        else if tag == "ask:accent" { [("Orange", "accent0", !c.blue), ("Blue", "accent1", c.blue)] }
+        else if tag == "ask:names" { [("Title", "names0", c.titles), ("File Name", "names1", !c.titles)] }
+        else if tag == "ask:width" { [("Narrow", "measure36", c.measure < 40.0), ("Normal", "measure46", c.measure >= 40.0 && c.measure <= 52.0), ("Wide", "measure60", c.measure > 52.0)] }
+        else if tag == "ask:focus" { [("Off", "focus0", c.focus == .Off), ("Sentence", "focus1", c.focus == .Sentence), ("Paragraph", "focus2", c.focus == .Paragraph)] }
+        else if tag == "counts" { [("Words", "count0", c.counts & 1 != 0), ("Characters", "count1", c.counts & 2 != 0), ("Paragraphs", "count2", c.counts & 4 != 0), ("Reading Time", "count3", c.counts & 8 != 0)] }
+        else { [] }
+    if tag == "ask:sort" { for i in 0..6 { m.push((SORTS[i].clone(), "sort$i", c.sort == i)) } }
+    if tag == "ask:font" { for i in 0..FONTS.len() { if i < 3 || a.has_duo { m.push((FONTS[i].clone(), "font$i", c.font == i)) } } }
+    let o: str = ""
+    for (name, pick, on) in m { o.push("${if o.is_empty() { "" } else { "\n" }}$name\t$pick${on_off(on)}") }
+    let _ = Native.popup(o)
+}
+
+fn App.sort_menu(a: App) -> str {
+    let s = a.cfg.sort
+    let o: str = "Sort By\t>\n"
+    for i in 0..6 {
+        if i == 2 || i == 4 { o.push("\n") }
+        o.push("${SORTS[i]}\tsort$i${on_off(s == i)}\n")
+    }
+    o.push("\nFolders First\tsortdirs${on_off(!a.cfg.mixed)}\n\t<\nTitles as Names\ttitles${on_off(a.cfg.titles)}\nRecents\trecents${on_off(a.cfg.recents)}")
+    o
+}
+
+fn App.folder_menu(mut a: App) needs { Native } {
+    a.shelf.menu = ""
+    a.shelf.menu_tab = 0
+    let o: str = ""
+    for r in a.cfg.recent { if !r.contains("\n") && !r.contains("\t") { o.push("${base_name(r)}\troot:$r${on_off(r == a.tree.root)}\n") } }
+    if !o.is_empty() { o.push("\n") }
+    o.push("Open Folder…\tfolder")
+    if !a.tree.root.is_empty() { o.push("\nClose Folder\tclosefolder") }
+    let _ = Native.popup(o)
+}
+
+/// The menu for a file or folder, or for the empty part of the sidebar.
+pub fn App.path_menu(a: App, path: str, dir: bool) -> str {
+    if path.is_empty() { return "New Note\tnew\nNew Folder\tnewfolder\n\nShow in Finder\trevealroot\n\n${a.sort_menu()}" }
+    if dir { return "New Note\tnew\nNew Folder\tnewfolder\n\nCopy Path\tcopypath\nCopy Relative Path\tcopyrel\nShow in Finder\treveal\n\nRename…\trename\nMove to Trash\ttrash" }
+    let pin = if a.cfg.pins.contains(path) { "Unpin" } else { "Pin" }
+    "Open\topenhere\nOpen in New Tab\topentab\n$pin\tpin\nDuplicate\tduplicate\n\nCopy Path\tcopypath\nCopy Relative Path\tcopyrel\nShow in Finder\treveal\n\nRename…\trename\nMove to Trash\ttrash"
+}
+
+pub fn App.tab_menu(a: App, i: u64) -> str {
+    let o: str = "Close\tclose"
+    if a.notes.len() > 1 { o.push("\nClose Others\tcloseothers\nClose All\tcloseall") }
+    if a.notes[i].path.is_empty() { return o }
+    o.push("\n\n")
+    if a.in_root(a.notes[i].path) { o.push("Show in Sidebar\tunveil\n") }
+    o.push("Copy Path\tcopypath\nShow in Finder\treveal")
+    o
+}
+
+/// Shows the menu for whatever is under the pointer.
+fn App.menu_at(mut a: App, x: f32, y: f32) needs { Native } {
+    a.shelf.menu = ""
+    a.shelf.menu_tab = 0
+    if x < a.side() {
+        if y < SIDE_TOP || y > a.h - INSET || a.tree.root.is_empty() { return }
+        let k = ((y - SIDE_TOP + a.tree.scroll) / ROW_H).to_u64()
+        let n = a.shelf.lead.len()
+        let dir = false
+        if k < n { a.shelf.menu = a.shelf.lead[k].path.clone() } else if k - n < a.tree_rows() {
+            a.shelf.menu = a.tree.rows[k - n].path.clone()
+            dir = a.tree.rows[k - n].dir
+        }
+        let _ = Native.popup(a.path_menu(a.shelf.menu, dir))
+    } else if y > BAR_H {
+        let _ = Native.popup("Cut\tcut\nCopy\tcopy\nPaste\tpaste\nCopy as HTML\thtml\n\nBold\tbold\nItalic\titalic\nLink\tlink")
+    } else {
+        let i = if a.notes.len() == 1 { 0 } else { a.shelf.over }
+        if i >= a.notes.len() { return }
+        a.shelf.menu = a.notes[i].path.clone()
+        a.shelf.menu_tab = a.notes[i].key
+        let _ = Native.popup(a.tab_menu(i))
+    }
+}
+
+// ---- Changes on disk
+
+/// Takes in the paths of files that changed. A note edited here or elsewhere goes to the top of Recents.
+fn App.touched(mut a: App, paths: Vec<str>) needs { Native } {
+    if a.tree.root.is_empty() { return }
+    let scan = paths.len() > 40
+    for p in paths {
+        if !is_note(p) || !a.in_root(p) { continue }
+        // The open note goes by the text on screen.
+        if p != a.notes[a.cur].path { a.tree.titles.remove(p) }
+        a.shelf.stale = true
+        if scan { continue }
+        let had = a.cfg.latest.contains(p)
+        a.cfg.latest.retain(|x| x != p)
+        if Native.mtime_ns(p) == 0 {
+            if had { scan = true }
+            continue
+        }
+        // With few notes a new one can be the tenth.
+        if !had && a.cfg.count < RECENT_MIN { scan = true }
+        if base_name(p).starts_with(".") { continue }
+        let late: Vec<str> = [p.clone()]
+        for x in a.cfg.latest { if late.len() < 40 { late.push(x.clone()) } }
+        a.cfg.latest = move late
+    }
+    if a.shelf.stale { for i in 0..a.tree.rows.len() { if !a.tree.rows[i].dir && a.cfg.titles && !a.tree.titles.contains(a.tree.rows[i].path) { a.tree.rows[i].label = "" } } }
+    if scan { let _ = Native.scan(a.tree.root) }
+}
+
+/// Takes the answer to `Native.scan`: the folder, the number of notes, then their paths.
+fn App.scanned(mut a: App, text: str) {
+    let n: u64 = 0
+    let late: Vec<str> = []
+    let count: u64 = 0
+    for l in text.lines() {
+        if n == 0 && l != a.tree.root { return }
+        if n == 1 { count = std.num.parse_u64(l) ?? 0 }
+        if n > 1 { late.push(l.clone()) }
+        n += 1
+    }
+    if count == a.cfg.count && late == a.cfg.latest { return }
+    a.cfg.count = count
+    a.cfg.latest = move late
+    a.shelf.stale = true
+}
+
+// ---- Search
+
+/// The folder a new note goes to: the one under the menu, none in a workspace, else the open note's.
+fn App.new_dir(a: App) -> str needs { Native } {
+    let t = a.menu_path.clone()
+    if !t.is_empty() && a.menu_tab == 0 { return if Native.is_dir(t) == 1 { t } else { dir_name(t) } }
+    let p = a.notes[a.cur].path.clone()
+    if !a.tree.root.is_empty() || p.is_empty() || p.starts_with("${a.drafts()}/") { "" } else { dir_name(p) }
+}
+
+/// Without a folder, search offers the notes used lately and ways to open more.
+fn App.offer_places(a: App, mut items: Vec<Item>) needs { std.sys.Fs } {
+    let i = a.memory.places.len()
+    while i > 0 && items.len() < 30 {
+        i -= 1
+        let p = a.memory.places[i].path.clone()
+        let had = false
+        for x in items { if x.tag == p { had = true } }
+        if !had && (std.sys.Fs.exists(p) ?? false) { items.push(file_item("", p)) }
+    }
+    for c in COMMANDS { if c.0 == "open" || c.0 == "folder" { items.push(command_item(c)) } }
+}
+
+fn App.find_places(a: App, q: str, mut items: Vec<Item>) needs { std.sys.Fs } {
+    let all: Vec<Item> = []
+    for n in a.notes { if !n.path.is_empty() { all.push(file_item("", n.path)) } }
+    a.offer_places(mut all)
+    let names: Vec<str> = []
+    for x in all { if x.tag.starts_with("/") { names.push("${x.label} ${x.detail}") } }
+    let m = fuzzy.Matcher.new(.Smart)
+    for r in m.rank_lines(q, names.view_of(), 30, .Fuzzy) { items.push(Item { label: all[r.index].label.clone(), detail: all[r.index].detail.clone(), tag: all[r.index].tag.clone() }) }
+    find_commands(q, mut items)
+}
+
+/// Commands that match come after the notes.
+fn find_commands(q: str, mut items: Vec<Item>) {
+    let names: Vec<str> = []
+    for c in COMMANDS { names.push(c.1.clone()) }
+    let m = fuzzy.Matcher.new(.Smart)
+    for r in m.rank_lines(q, names.view_of(), 6, .Fuzzy) { items.push(command_item(COMMANDS[r.index])) }
+}
+
+fn command_item(c: (str, str, str)) -> Item { Item { label: c.1.clone(), detail: c.2.clone(), tag: c.0.clone() } }

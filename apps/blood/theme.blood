@@ -1,0 +1,192 @@
+/// Colors and the user's preferences.
+namespace writer
+
+@derive(Copy, Eq)
+pub enum Mode { System, Light, Dark }
+
+@derive(Copy)
+pub struct Pal {
+    pub dark: bool = true
+    pub bg: ui.Color = ui.Color.clear()
+    pub fg: ui.Color = ui.Color.clear()
+    /// Text, from the words of a note to icons nobody points at.
+    pub soft: ui.Color = ui.Color.clear()
+    pub dim: ui.Color = ui.Color.clear()
+    pub icon: ui.Color = ui.Color.clear()
+    pub faint: ui.Color = ui.Color.clear()
+    /// Hairlines, and the edge of what floats.
+    pub line: ui.Color = ui.Color.clear()
+    pub border: ui.Color = ui.Color.clear()
+    /// Fills, from the lightest.
+    pub card: ui.Color = ui.Color.clear()
+    pub code: ui.Color = ui.Color.clear()
+    pub hover: ui.Color = ui.Color.clear()
+    pub press: ui.Color = ui.Color.clear()
+    pub input: ui.Color = ui.Color.clear()
+    pub tab: ui.Color = ui.Color.clear()
+    pub track: ui.Color = ui.Color.clear()
+    pub panel: ui.Color = ui.Color.clear()
+    pub side: ui.Color = ui.Color.clear()
+    pub side_tint: ui.Color = ui.Color.clear()
+    pub accent: ui.Color = ui.Color.clear()
+    pub link: ui.Color = ui.Color.clear()
+    pub sel: ui.Color = ui.Color.clear()
+    pub hilite: ui.Color = ui.Color.clear()
+}
+
+pub const ORANGE: u32 = 0xFF6A00
+pub const BLUE: u32 = 0x0AB6F0
+
+/// The original's two themes: every shade is some of the text color on the page color.
+pub fn Pal.of(dark: bool, blue: bool) -> Pal {
+    let bg = ui.Color.from_rgb(if dark { 0x111111 } else { 0xFFFFFF }, 1.0)
+    let fg = ui.Color.from_rgb(if dark { 0xFCFCFC } else { 0x0D0D0D }, 1.0)
+    let accent = ui.Color.from_rgb(if blue { if dark { BLUE } else { 0x0091CC } } else { ORANGE }, 1.0)
+    // `--contrast` with the settings the original starts with.
+    let k: f32 = if dark { 0.328 } else { 0.36 }
+    Pal {
+        dark, bg, fg, accent, link: accent, side: bg
+        soft: ui.Color.mix_srgb(bg, fg, 0.8)
+        dim: ui.Color.mix_srgb(bg, fg, 0.54)
+        icon: ui.Color.mix_srgb(bg, fg, 0.4)
+        faint: ui.Color.mix_srgb(bg, fg, 0.3)
+        line: ui.Color.mix_srgb(bg, fg, k * 0.18)
+        border: ui.Color.mix_srgb(bg, fg, k * 0.3)
+        card: if dark { ui.Color.mix_srgb(bg, fg, k * 0.1) } else { bg }
+        code: ui.Color.mix_srgb(bg, fg, k * 0.16)
+        hover: ui.Color.mix_srgb(bg, fg, k * 0.18)
+        press: ui.Color.mix_srgb(bg, fg, k * 0.26)
+        input: ui.Color.mix_srgb(bg, fg, k * (if dark { 0.28 } else { 0.2 }))
+        tab: ui.Color.mix_srgb(bg, fg, k * (if dark { 0.34 } else { 0.24 }))
+        track: ui.Color.mix_srgb(bg, fg, k * 0.58)
+        panel: if dark { ui.Color.mix_srgb(bg, fg, k * 0.1) } else { bg }
+        side_tint: bg.with_alpha(if dark { 0.84 } else { 0.71 })
+        sel: tint(bg, accent, 0.3)
+        hilite: ui.Color.from_rgb(0xFFD60A, if dark { 0.13 } else { 0.42 })
+    }
+}
+
+/// `t` of the color `c` over `bg` as a browser blends it. The renderer blends light, not sRGB values, so
+/// this finds the thinnest color that lands on the same shade.
+priv fn tint(bg: ui.Color, c: ui.Color, t: f32) -> ui.Color {
+    let to = ui.Color.mix_srgb(bg, c, t)
+    let a = std.num.max(std.num.max(need(bg.r, to.r), need(bg.g, to.g)), std.num.max(need(bg.b, to.b), 0.01))
+    let back = 1.0 - a
+    ui.Color { r: (to.r - bg.r * back) / a, g: (to.g - bg.g * back) / a, b: (to.b - bg.b * back) / a, a }
+}
+
+/// The least alpha that can take a channel from `from` to `to`.
+priv fn need(from: f32, to: f32) -> f32 { if to < from { 1.0 - to / from } else { (to - from) / (1.0001 - from) } }
+
+/// The text color thinned until it looks like the shade `c` does on the page, for use where something shows through.
+pub fn Pal.over(p: Pal, c: ui.Color) -> ui.Color { p.fg.with_alpha((c.r - p.bg.r) / (p.fg.r - p.bg.r)) }
+
+/// Colors for code tones and parts of speech.
+pub fn Pal.ink(p: Pal, ink: u8) -> ui.Color {
+    let (l, d): (u32, u32) = match ink {
+        1 => (0xA626A4, 0xC792EA)
+        2 => (0x34782F, 0x9CCC7A)
+        3 => (0x6E6E6A, 0x7A7A78)
+        4 => (0x9A5A00, 0xF0A45D)
+        5 => (0xA8700A, 0xE5C07B)
+        6 => (0x3066D6, 0x82AAFF)
+        7 => (0xC2413A, 0xE88388)
+        INK_NOUN => (0xBE2A34, 0xDE7F8B)
+        INK_VERB => (0x3476B9, 0x7B9FC2)
+        INK_ADJ => (0xA66501, 0xC59251)
+        INK_ADV => (0xB24FA3, 0xBA8DB2)
+        INK_CONJ => (0x3F831D, 0x82A56F)
+        _ => { return p.fg }
+    }
+    ui.Color.from_rgb(if p.dark { d } else { l }, 1.0)
+}
+
+/// Typefaces offered in Settings.
+pub const FONTS: [str; 4] = ["System", "Serif", "Mono", "iA Writer Duo"]
+
+pub struct Config {
+    pub mode: Mode = .System
+    pub blue: bool = false
+    pub font: u64 = 0
+    pub size: f32 = 16.0
+    /// Column width in ems.
+    pub measure: f32 = 46.0
+    pub focus: FocusMode = .Off
+    pub typewriter: bool = false
+    pub speech: bool = false
+    pub check: bool = false
+    pub sidebar: bool = true
+    pub side_w: f32 = 240.0
+    pub root: str = ""
+    pub recent: Vec<str> = []
+    pub tabs: Vec<str> = []
+    pub cur: u64 = 0
+    /// Pinned notes, the one pinned last first.
+    pub pins: Vec<str> = []
+    /// Order of the sidebar (see `Tree`).
+    pub sort: u64 = 0
+    pub mixed: bool = false
+    pub titles: bool = true
+    pub recents: bool = true
+    /// Bits of what the footer counts: words, characters, paragraphs, minutes.
+    pub counts: u64 = 7
+    /// Bits of the sidebar sections that are closed.
+    pub folded: u64 = 0
+    /// Notes in the folder and the ones changed last, as of the last scan, so the next start shows them at once.
+    pub count: u64 = 0
+    pub latest: Vec<str> = []
+}
+
+/// Reads `key value` lines; unknown keys are skipped.
+pub fn Config.parse(text: str) -> Config {
+    let c = Config {}
+    for line in text.lines() {
+        let i: u64 = 0
+        while i < line.len() && line.byte(i) != ' ' { i += 1 }
+        if i >= line.len() { continue }
+        let k: view str = line[..i]
+        let v: view str = line[i + 1..]
+        let on = v == "1"
+        if k == "mode" { c.mode = if v == "light" { .Light } else if v == "dark" { .Dark } else { .System } }
+        else if k == "blue" { c.blue = on }
+        else if k == "font" { c.font = std.num.min(std.num.parse_u64(v) ?? 0, FONTS.len() - 1) }
+        else if k == "size" { c.size = std.num.clamp(std.num.parse_u64(v) ?? 16, 10, 40).to_f32() }
+        else if k == "measure" { c.measure = std.num.clamp(std.num.parse_u64(v) ?? 46, 30, 64).to_f32() }
+        else if k == "focus" { c.focus = if v == "sentence" { .Sentence } else if v == "paragraph" { .Paragraph } else { .Off } }
+        else if k == "typewriter" { c.typewriter = on }
+        else if k == "speech" { c.speech = on }
+        else if k == "check" { c.check = on }
+        else if k == "sidebar" { c.sidebar = on }
+        else if k == "side_w" { c.side_w = std.num.clamp(std.num.parse_u64(v) ?? 240, 220, 480).to_f32() }
+        else if k == "root" { c.root = v.to_owned() }
+        else if k == "recent" { c.recent.push(v.to_owned()) }
+        else if k == "tab" { c.tabs.push(v.to_owned()) }
+        else if k == "pin" { c.pins.push(v.to_owned()) }
+        else if k == "sort" { c.sort = std.num.min(std.num.parse_u64(v) ?? 0, 5) }
+        else if k == "mixed" { c.mixed = on }
+        else if k == "titles" { c.titles = on }
+        else if k == "recents" { c.recents = on }
+        else if k == "counts" { c.counts = std.num.parse_u64(v) ?? 7 }
+        else if k == "folded" { c.folded = std.num.parse_u64(v) ?? 0 }
+        else if k == "count" { c.count = std.num.parse_u64(v) ?? 0 }
+        else if k == "latest" { c.latest.push(v.to_owned()) }
+        else if k == "cur" { c.cur = std.num.parse_u64(v) ?? 0 }
+    }
+    c
+}
+
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+pub fn Config.dump(c: Config) -> str {
+    let mode = match c.mode { .System => "system", .Light => "light", .Dark => "dark" }
+    let focus = match c.focus { .Off => "off", .Sentence => "sentence", .Paragraph => "paragraph" }
+    let o: str = "mode $mode\nfocus $focus\nfont ${c.font}\nsize ${c.size.to_u64()}\nmeasure ${c.measure.to_u64()}\nside_w ${c.side_w.to_u64()}\ncur ${c.cur}\n"
+    o.push("blue ${bit(c.blue)}\ntypewriter ${bit(c.typewriter)}\nspeech ${bit(c.speech)}\ncheck ${bit(c.check)}\nsidebar ${bit(c.sidebar)}\n")
+    if !c.root.is_empty() { o.push("root ${c.root}\n") }
+    for r in c.recent { o.push("recent $r\n") }
+    for t in c.tabs { o.push("tab $t\n") }
+    o.push("sort ${c.sort}\nmixed ${bit(c.mixed)}\ntitles ${bit(c.titles)}\nrecents ${bit(c.recents)}\ncounts ${c.counts}\nfolded ${c.folded}\ncount ${c.count}\n")
+    for p in c.pins { o.push("pin $p\n") }
+    for p in c.latest { o.push("latest $p\n") }
+    o
+}

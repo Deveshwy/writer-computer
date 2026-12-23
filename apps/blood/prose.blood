@@ -1,0 +1,170 @@
+/// Focus sentences, Style Check, parts of speech and code colors.
+namespace writer
+
+pub const INK_NOUN: u8 = 20
+pub const INK_VERB: u8 = 21
+pub const INK_ADJ: u8 = 22
+pub const INK_ADV: u8 = 23
+pub const INK_CONJ: u8 = 24
+
+/// The sentence around `col`.
+pub fn sentence_at(t: str, col: u64) -> (u64, u64) {
+    let n = t.len()
+    let a: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = t.byte(i)
+        if c == '.' || c == '!' || c == '?' {
+            let j = i + 1
+            while j < n && (t.byte(j) == '.' || t.byte(j) == '!' || t.byte(j) == '?' || t.byte(j) == '"' || t.byte(j) == ')' || t.byte(j) == '*') { j += 1 }
+            if j < n && t.byte(j) == ' ' && !is_short_form(t, i) {
+                if col <= j { return (a, j) }
+                while j < n && t.byte(j) == ' ' { j += 1 }
+                a = j
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    (a, n)
+}
+
+/// True after abbreviations such as `e.g.`, `Dr.` and single initials.
+priv fn is_short_form(t: str, dot: u64) -> bool {
+    let a = dot
+    while a > 0 && t.byte(a - 1) != ' ' && t.byte(a - 1) != '(' { a -= 1 }
+    let w: view str = t[a..dot]
+    if w.len() == 1 && w.byte(0) >= 'A' && w.byte(0) <= 'Z' { return true }
+    w == "e.g" || w == "i.e" || w == "Dr" || w == "Mr" || w == "Mrs" || w == "Ms" || w == "vs" || w == "etc" || w == "St" || w == "No"
+}
+
+const CUTS: str = "a bit|a lot of|absolutely|actually|all things considered|as a matter of fact|as a result of|at the end of the day|at this point in time|basically|by and large|completely|currently|definitely|due to the fact that|each and every|end result|entirely|essentially|extremely|fairly|first and foremost|for all intents and purposes|for the most part|for the purpose of|free gift|frankly|generally|going forward|honestly|I believe|I think|in fact|in my opinion|in order to|in spite of the fact that|in terms of|in the event that|in the process of|it is important to note that|it should be noted that|just|kind of|last but not least|literally|low-hanging fruit|make no mistake|more or less|needless to say|new innovation|obviously|of course|past history|perhaps|personally|pretty much|quite|rather|really|seriously|simply|somehow|somewhat|sort of|the fact of the matter|the fact that|think outside the box|to be honest|totally|truly|utilize|utterly|very|virtually|with regard to|with respect to"
+
+const BE: str = "|am|are|be|been|being|is|was|were|"
+const PARTS: str = "|begun|bought|broken|brought|built|caught|chosen|cut|done|drawn|driven|eaten|felt|forgotten|found|given|gone|grown|heard|held|hidden|kept|known|laid|led|left|lost|made|meant|met|paid|put|read|run|said|seen|sent|set|shown|shut|sold|spoken|spent|stolen|taken|taught|thought|thrown|told|understood|won|worn|written|"
+const NOT_PARTS: str = "|bed|embed|exceed|feed|hundred|indeed|naked|need|proceed|red|sacred|seed|speed|succeed|wicked|"
+
+priv fn listed(list: str, w: str) -> bool {
+    let n = w.len()
+    let i: u64 = 1
+    while i + n < list.len() {
+        let k: u64 = 0
+        while k < n && list.byte(i + k) == lower(w.byte(k)) { k += 1 }
+        if k == n && list.byte(i + n) == '|' { return true }
+        i = std.text.find_byte_in(list, i, list.len(), '|') + 1
+    }
+    false
+}
+
+/// Marks a form of "be" and the participle after it, with one adverb allowed between.
+priv fn passive_check(t: str, from: u64, mut f: Vec<u32>) {
+    let start: Option<u64> = .None
+    let skipped = false
+    let i = from
+    while i < t.len() {
+        if !is_word_byte(t.byte(i)) {
+            if t.byte(i) != ' ' && t.byte(i) != '*' && t.byte(i) != '_' { start = .None }
+            i += 1
+            continue
+        }
+        let a = i
+        while i < t.len() && is_word_byte(t.byte(i)) { i += 1 }
+        let w: view str = t[a..i]
+        if (f[a] & (S_CODE | S_LINK)) != 0 { start = .None; continue }
+        if listed(BE, w) {
+            if start is .None { start = .Some(a) }
+            skipped = false
+            continue
+        }
+        let .Some(s) = start else { continue }
+        if listed(PARTS, w) || (w.len() > 3 && w.ends_with("ed") && !listed(NOT_PARTS, w)) {
+            for k in s..i { if (f[k] & S_MARK) == 0 { f[k] = f[k] | S_PASSIVE } }
+            start = .None
+        } else if !skipped && (w.ends_with("ly") || w == "not" || w == "often" || w == "never" || w == "also" || w == "just") {
+            skipped = true
+        } else { start = .None }
+    }
+}
+
+/// Marks fillers, clichés and redundancies with `S_CUT`, and passive voice.
+pub fn style_check(t: str, from: u64, mut f: Vec<u32>) {
+    passive_check(t, from, mut f)
+    let n = t.len()
+    let i = from
+    while i < n {
+        let edge = i == 0 || !is_word_byte(t.byte(i - 1))
+        if edge && is_word_byte(t.byte(i)) && (f[i] & (S_CODE | S_LINK | S_MARK)) == 0 {
+            let k = cut_len(t, i)
+            if k > 0 {
+                for j in i..(i + k) { f[j] = f[j] | S_CUT }
+                i += k
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Where the phrases of each first letter start in `CUTS`, which is in alphabetical order.
+const CUT_AT: [u64; 27] = cut_starts()
+
+priv fn cut_starts() -> [u64; 27] {
+    let at: [u64; 27] = [CUTS.len(); 27]
+    for i in 0..CUTS.len() {
+        if i > 0 && CUTS.byte(i - 1) != '|' { continue }
+        let c = (lower(CUTS.byte(i)) - 'a').to_u64()
+        for k in 0..=c { if at[k] > i && (k == c || at[k] == CUTS.len()) { at[k] = i } }
+    }
+    at
+}
+
+/// Length of the longest listed phrase at `i`.
+priv fn cut_len(t: str, i: u64) -> u64 {
+    let best: u64 = 0
+    let c0 = lower(t.byte(i))
+    if c0 < 'a' || c0 > 'z' { return 0 }
+    let p = CUT_AT[(c0 - 'a').to_u64()]
+    let n = CUT_AT[(c0 - 'a').to_u64() + 1]
+    while p < n {
+        let e = p
+        while e < n && CUTS.byte(e) != '|' { e += 1 }
+        let len = e - p
+        if lower(CUTS.byte(p)) == c0 && len > best && i + len <= t.len() {
+            let k: u64 = 0
+            while k < len && lower(CUTS.byte(p + k)) == lower(t.byte(i + k)) { k += 1 }
+            if k == len && (i + len == t.len() || !is_word_byte(t.byte(i + len))) { best = len }
+        }
+        p = e + 1
+    }
+    best
+}
+
+/// Runs one code line through the lexer. Tones land in `inks` when `keep` is set.
+pub fn lex_into(mut lx: syntax.Lexer, t: str, mut inks: Vec<u8>, keep: bool) {
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lx, t, mut spans)
+    if !keep { return }
+    for s in spans {
+        let ink: u8 = match s.tone {
+            .Keyword => 1
+            .StringLit => 2
+            .Comment => 3
+            .Number | .Constant => 4
+            .Type => 5
+            .Function => 6
+            .Property => 7
+            _ => 0
+        }
+        if ink != 0 { for k in s.start..std.num.min(s.end, inks.len()) { inks[k] = ink } }
+    }
+}
+
+/// Tags words with their part of speech through the system tagger.
+pub fn speech_inks(t: str, mut inks: Vec<u8>) needs { Native } {
+    if t.is_empty() { return }
+    let bytes: [u8] = t
+    let _ = Native.speech(bytes, mut inks)
+}

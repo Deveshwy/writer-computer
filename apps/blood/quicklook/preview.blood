@@ -1,0 +1,435 @@
+/// Renders a Markdown file as a page for Quick Look. Everything happens before the page is shown,
+/// because Quick Look runs no scripts.
+namespace preview
+
+/// Longest source rendered; the rest is cut at a line end.
+pub const LIMIT: u64 = 1_500_000
+
+// Private-use characters that carry parts of the page through the Markdown renderer.
+const LEAD: u8 = 0xEE
+const HOLD: u8 = 0xA0
+const HOLD_END: u8 = 0xA1
+const HI: u8 = 0xA2
+const HI_END: u8 = 0xA3
+
+priv fn tag(mut out: str, b: u8) {
+    let raw: [u8; 3] = [LEAD, 0x80, b]
+    out.push(std.text.from_utf8_lossy(raw))
+}
+
+pub fn escape(t: str, mut out: str) {
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let r = if c == '<' { "&lt;" } else if c == '>' { "&gt;" } else if c == '&' { "&amp;" } else if c == '"' { "&quot;" } else { "" }
+        if r.is_empty() { continue }
+        let s: view str = t[from..i]
+        out.push(s)
+        out.push(r)
+        from = i + 1
+    }
+    let s: view str = t[from..]
+    out.push(s)
+}
+
+priv fn unescape(t: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) != '&' { i += 1; continue }
+        let rest: view str = t[i..]
+        let (n, r): (u64, str) = if rest.starts_with("&lt;") { (4, "<") } else if rest.starts_with("&gt;") { (4, ">") } else if rest.starts_with("&amp;") { (5, "&") } else if rest.starts_with("&quot;") { (6, "\"") } else { (0, "") }
+        if n == 0 { i += 1; continue }
+        let s: view str = t[from..i]
+        out.push(s)
+        out.push(r)
+        i += n
+        from = i
+    }
+    let s: view str = t[from..]
+    out.push(s)
+    out
+}
+
+priv fn at(t: str, i: u64) -> u8 { if i < t.len() { t.byte(i) } else { 0 } }
+
+priv fn find(t: str, what: str, from: u64) -> Option<u64> {
+    if from >= t.len() { return .None }
+    let s: view str = t[from..]
+    let r = try s.find(what)
+    let .Some(i) = r.ok() else { return .None }
+    .Some(from + i)
+}
+
+/// The settings block at the top of a note: its fields and where the text starts.
+pub fn front(src: str) -> (Vec<(str, str)>, u64) {
+    let out: Vec<(str, str)> = []
+    if !src.starts_with("---\n") && !src.starts_with("---\r\n") { return (move out, 0) }
+    let i = (src.find("\n") ?? 0) + 1
+    while i < src.len() {
+        let e = find(src, "\n", i) ?? src.len()
+        let line: view str = src[i..e]
+        let t = line.trim()
+        i = std.num.min(e + 1, src.len())
+        if t == "---" || t == "..." { return (move out, i) }
+        if t.is_empty() || t.starts_with("#") { continue }
+        let nested = line.byte(0) == ' ' || line.byte(0) == '-' || line.byte(0) == '\t'
+        if nested && out.len() > 0 {
+            let v = strip_dash(t)
+            let k = out.len() - 1
+            if !out[k].1.is_empty() { out[k].1.push(", ") }
+            out[k].1.push(v)
+            continue
+        }
+        let c = t.find(":") ?? 0
+        if c == 0 { return ([], 0) }
+        out.push((part(t, 0, c), bare(part(t, c + 1, t.len()))))
+    }
+    ([], 0)
+}
+
+priv fn part(t: str, a: u64, b: u64) -> str {
+    let s: view str = t[a..b]
+    s.trim()
+}
+
+priv fn strip_dash(t: str) -> str {
+    if !t.starts_with("- ") { return bare(t) }
+    let s: view str = t[2..]
+    bare(s.trim())
+}
+
+/// Drops the quotes or list brackets around a value.
+priv fn bare(t: str) -> str {
+    let n = t.len()
+    if n < 2 { return t.clone() }
+    let a = t.byte(0)
+    let b = t.byte(n - 1)
+    if (a == '"' && b == '"') || (a == '\'' && b == '\'') || (a == '[' && b == ']') {
+        let s: view str = t[1..n - 1]
+        return s.to_owned()
+    }
+    t.clone()
+}
+
+/// Rewrites what Markdown itself has no marks for: math, highlights and links between notes.
+pub fn prepare(src: str, mut held: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    let fence: u64 = 0
+    let fence_ch: u8 = 0
+    let hi = false
+    let line_start = true
+    while i < src.len() {
+        let c = src.byte(i)
+        if line_start {
+            line_start = false
+            hi = false
+            let j = i
+            while at(src, j) == ' ' || at(src, j) == '>' { j += 1 }
+            let f = at(src, j)
+            let n: u64 = 0
+            if f == '`' || f == '~' { while at(src, j + n) == f { n += 1 } }
+            if n >= 3 && (fence == 0 || (f == fence_ch && n >= fence)) {
+                fence = if fence == 0 { n } else { 0 }
+                fence_ch = f
+                i = find(src, "\n", i) ?? src.len()
+                continue
+            }
+        }
+        if c == '\n' { line_start = true; i += 1; continue }
+        if fence != 0 {
+            i = find(src, "\n", i) ?? src.len()
+            continue
+        }
+        if c == '\\' { i += 2; continue }
+        if c == '`' {
+            let n: u64 = 1
+            while at(src, i + n) == '`' { n += 1 }
+            let j = i + n
+            let close: u64 = 0
+            while j < src.len() && !(src.byte(j) == '\n' && at(src, j + 1) == '\n') {
+                if src.byte(j) != '`' { j += 1; continue }
+                let m: u64 = 0
+                while at(src, j + m) == '`' { m += 1 }
+                if m == n { close = j + m; break }
+                j += m
+            }
+            i = if close > 0 { close } else { i + n }
+            continue
+        }
+        if c == '$' {
+            let wide = at(src, i + 1) == '$'
+            let a = if wide { i + 2 } else { i + 1 }
+            let e = math_end(src, a, wide)
+            if e > a {
+                let body: view str = src[a..e]
+                let html: str = ""
+                formula(body, wide, mut html)
+                let s: view str = src[from..i]
+                out.push(s)
+                tag(mut out, HOLD)
+                out.push_u64(held.len())
+                tag(mut out, HOLD_END)
+                held.push(move html)
+                i = if wide { e + 2 } else { e + 1 }
+                from = i
+                continue
+            }
+            i = a
+            continue
+        }
+        if c == '=' && at(src, i + 1) == '=' && at(src, i + 2) != '=' && (i == 0 || src.byte(i - 1) != '=') {
+            let eol = find(src, "\n", i) ?? src.len()
+            let closes = find(src, "==", i + 2) ?? src.len()
+            if hi || (closes < eol && at(src, i + 2) != ' ') {
+                let s: view str = src[from..i]
+                out.push(s)
+                tag(mut out, if hi { HI_END } else { HI })
+                hi = !hi
+                i += 2
+                from = i
+                continue
+            }
+        }
+        if c == '[' && at(src, i + 1) == '[' {
+            let eol = find(src, "\n", i) ?? src.len()
+            let e = find(src, "]]", i) ?? src.len()
+            if e < eol && e > i + 2 {
+                let s: view str = src[from..i]
+                out.push(s)
+                let body: view str = src[i + 2..e]
+                let bar = body.find("|") ?? 0
+                let name: view str = if bar > 0 { body[bar + 1..] } else { body }
+                let html: str = "<a class=\"note\">"
+                escape(name, mut html)
+                html.push("</a>")
+                tag(mut out, HOLD)
+                out.push_u64(held.len())
+                tag(mut out, HOLD_END)
+                held.push(move html)
+                i = e + 2
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    let s: view str = src[std.num.min(from, src.len())..]
+    out.push(s)
+    out
+}
+
+/// Where a formula that starts at `a` ends, or 0. One dollar sign needs text right inside both
+/// ends and no digit after, so prices stay prices.
+priv fn math_end(t: str, a: u64, wide: bool) -> u64 {
+    if !wide && (at(t, a) == ' ' || at(t, a) == '\n' || at(t, a) == 0) { return 0 }
+    let j = a
+    while j < t.len() {
+        let c = t.byte(j)
+        if c == '\\' { j += 2; continue }
+        if c == '\n' && (!wide || at(t, j + 1) == '\n') { return 0 }
+        if c == '`' && !wide { return 0 }
+        if c == '$' {
+            if wide {
+                if at(t, j + 1) == '$' { return j }
+            } else {
+                let n = at(t, j + 1)
+                if t.byte(j - 1) == ' ' || (n >= '0' && n <= '9') { return 0 }
+                return j
+            }
+        }
+        j += 1
+    }
+    0
+}
+
+/// Highlighted code. Unknown languages stay plain.
+pub fn code(src: str, lang: str, mut out: str) {
+    let lx = syntax.start(lang)
+    let n: u64 = 0
+    for line in src.split("\n") {
+        if n > 0 { out.push("\n") }
+        n += 1
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lx, line, mut spans)
+        let from: u64 = 0
+        for s in spans {
+            let k = match s.tone {
+                .Keyword => "k"
+                .StringLit => "s"
+                .Comment => "c"
+                .Number | .Constant => "n"
+                .Type => "t"
+                .Function => "f"
+                .Property => "p"
+                _ => ""
+            }
+            if k.is_empty() || s.start < from || s.end > line.len() { continue }
+            let a: view str = line[from..s.start]
+            escape(a, mut out)
+            out.push("<i class=")
+            out.push(k)
+            out.push(">")
+            let b: view str = line[s.start..s.end]
+            escape(b, mut out)
+            out.push("</i>")
+            from = s.end
+        }
+        let r: view str = line[from..]
+        escape(r, mut out)
+    }
+}
+
+/// Fills in what `prepare` set aside, and draws code and diagrams.
+pub fn finish(html: str, held: Vec<str>, mut out: str) {
+    let fenced: str = "<pre><code class=\"language-"
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < html.len() {
+        let c = html.byte(i)
+        if c == '<' {
+            let rest: view str = html[i..]
+            if rest.starts_with(fenced) {
+                let q = find(html, "\"", i + fenced.len()) ?? html.len()
+                let e = find(html, "</code></pre>", i) ?? html.len()
+                if q + 2 <= e && e < html.len() {
+                    let s: view str = html[from..i]
+                    out.push(s)
+                    let lang: view str = html[i + fenced.len()..q]
+                    let body: view str = html[q + 2..e]
+                    let src = unescape(body)
+                    if !(lang == "mermaid" && diagram(src, mut out)) {
+                        out.push("<pre><code>")
+                        code(src, lang, mut out)
+                        out.push("</code></pre>")
+                    }
+                    i = e + 13
+                    from = i
+                    continue
+                }
+            }
+        }
+        if c == LEAD && at(html, i + 1) == 0x80 && at(html, i + 2) >= HOLD && at(html, i + 2) <= HI_END {
+            let s: view str = html[from..i]
+            out.push(s)
+            let b = html.byte(i + 2)
+            i += 3
+            if b == HI { out.push("<mark>") }
+            if b == HI_END { out.push("</mark>") }
+            if b == HOLD {
+                let n: u64 = 0
+                while at(html, i) >= '0' && at(html, i) <= '9' { n = n * 10 + (html.byte(i) - '0').to_u64(); i += 1 }
+                if at(html, i) == LEAD { i += 3 }
+                if n < held.len() { out.push(held[n]) }
+            }
+            from = i
+            continue
+        }
+        i += 1
+    }
+    let s: view str = html[from..]
+    out.push(s)
+}
+
+/// The page's own colors, so a diagram looks like part of the text.
+priv fn tint(s: mermaid.Style, text: u32, line: u32, bg: u32, fill: u32, border: u32) -> mermaid.Style {
+    mermaid.Style {
+        text: color.from_rgba_u32(text), muted: color.from_rgba_u32(line), line: color.from_rgba_u32(line)
+        surface: color.from_rgba_u32(bg), label_bg: color.from_rgba_u32(bg), node_fill: color.from_rgba_u32(fill)
+        node_border: color.from_rgba_u32(border), cluster_border: color.from_rgba_u32(border)
+        surface_border: s.surface_border, cluster_fill: s.cluster_fill, font_pt: 13.0, edge_font_pt: 12.0, stroke_width: 1.25
+    }
+}
+
+/// Both color schemes are drawn; the page shows the one in use.
+priv fn diagram(src: str, mut out: str) -> bool {
+    if !mermaid.may_draw(src) { return false }
+    let light = tint(mermaid.Style.light(), 0x1a1a18ff, 0x78776fff, 0xfbfaf8ff, 0xffffffff, 0xc9c8c3ff)
+    let dark = tint(mermaid.Style.dark(), 0xedededff, 0x8a8a88ff, 0x141414ff, 0x202020ff, 0x4a4a48ff)
+    let a = mermaid.render_svg_bare(src, light) ?? ""
+    let b = mermaid.render_svg_bare(src, dark) ?? ""
+    if a.is_empty() || b.is_empty() { return false }
+    out.push("<figure class=lite>")
+    out.push(a)
+    out.push("</figure><figure class=dark>")
+    out.push(b)
+    out.push("</figure>")
+    true
+}
+
+/// The page for one file. `name` titles it when the note has no heading of its own.
+pub fn page(src: str, name: str, css: str) -> str {
+    let end = src.len()
+    if end > LIMIT {
+        end = LIMIT
+        while end > 0 && src.byte(end - 1) != '\n' { end -= 1 }
+    }
+    let whole: view str = src[..end]
+    let (fields, body_at) = front(whole)
+    let body: view str = whole[body_at..]
+    let held: Vec<str> = []
+    let ready = prepare(body, mut held)
+    let html = md.to_html_with(ready, md.Options.gfm())
+    let out: str = "<!doctype html><html><head><meta charset=utf-8><meta name=color-scheme content=\"light dark\"><title>"
+    escape(name, mut out)
+    out.push("</title><style>")
+    out.push(css)
+    out.push("</style></head><body><main>")
+    if fields.len() > 0 { properties(fields, mut out) }
+    finish(html, held, mut out)
+    if end < src.len() { out.push("<p class=cut>The preview ends here. Open the file to read the rest.</p>") }
+    out.push("</main></body></html>")
+    out
+}
+
+priv fn properties(fields: Vec<(str, str)>, mut out: str) {
+    out.push("<dl>")
+    for f in fields {
+        out.push("<dt>")
+        escape(f.0, mut out)
+        out.push("</dt><dd>")
+        if f.0 == "tags" || f.0 == "categories" || f.0 == "aliases" {
+            for t in f.1.split(",") {
+                out.push("<b>")
+                escape(bare(t.trim()), mut out)
+                out.push("</b>")
+            }
+        } else {
+            escape(f.1, mut out)
+        }
+        out.push("</dd>")
+    }
+    out.push("</dl>")
+}
+
+// ---- The C side: render, read the length, copy, free.
+
+struct Page { html: str }
+
+@export("wr_page_make")
+pub fn page_make(src: [u8], name: [u8], css: [u8]) -> u64 {
+    std.hot.box_new<Page>(Page { html: page(std.text.from_utf8_lossy(src), std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(css)) })
+}
+
+@export("wr_page_len")
+pub fn page_len(h: u64) -> u64 {
+    let .Some(p) = std.hot.try_box_take<Page>(h) else { return 0 }
+    defer { std.hot.box_put<Page>(h, move p) }
+    p.html.len()
+}
+
+@export("wr_page_take")
+pub fn page_take(h: u64, mut out: [u8]) -> u64 {
+    let .Some(p) = std.hot.try_box_take<Page>(h) else { return 0 }
+    defer { std.hot.box_put<Page>(h, move p) }
+    let raw: [u8] = p.html
+    let n = std.num.min(raw.len(), out.len())
+    for i in 0..n { out[i] = raw[i] }
+    n
+}
+
+@export("wr_page_free")
+pub fn page_free(h: u64) -> bool { std.hot.try_box_drop<Page>(h) }

@@ -1,0 +1,128 @@
+/// Diagrams on the page: which kind a source is, and the finished pictures kept on the GPU.
+namespace writer
+
+/// One finished diagram. `w == 0` marks a source that cannot be drawn.
+priv struct Plate {
+    hash: u64
+    room: f32
+    id: ui.ImageId = ui.ImageId.none()
+    w: f32 = 0.0
+    h: f32 = 0.0
+    bytes: u64 = 0
+    used: u64 = 0
+}
+
+/// Pictures of the note's diagrams, drawn in the page's colors.
+pub struct Arts {
+    inks: Inks = Inks {}
+    widths: Widths = Widths {}
+    all: Vec<Plate> = []
+    /// Counts up when pictures are thrown away, so lines holding one are laid out again.
+    gen: u64 = 0
+    clock: u64 = 0
+}
+
+const ARTS_MAX: u64 = 16
+const ARTS_BYTES: u64 = 48_000_000
+
+/// Takes the page's colors. A change throws the pictures away.
+pub fn Arts.theme(mut a: Arts, p: Pal, host: u64) needs { ui.WindowHost } {
+    let k = Inks { bg: srgb(p.bg.r, p.bg.g, p.bg.b), fg: srgb(p.fg.r, p.fg.g, p.fg.b), accent: srgb(p.accent.r, p.accent.g, p.accent.b), dark: p.dark }
+    if k == a.inks { return }
+    a.inks = k
+    a.gen += 1
+    for x in a.all { if x.w > 0.0 { ui.WindowHost.release_image(host, x.id.raw.to_u64()) } }
+    a.all.clear()
+}
+
+/// Marks the picture as on screen, so it is the last to go. Returns what its line's layout depends on.
+fn Arts.touch(mut a: Arts, hash: u64) -> u64 {
+    a.clock += 1
+    for i in 0..a.all.len() { if a.all[i].hash == hash { a.all[i].used = a.clock } }
+    a.gen
+}
+
+/// The drawing of a mermaid source, or none when it is not understood.
+fn draw_mermaid(src: str, k: Inks, w: Widths, room: f32) -> Option<Draw> {
+    if src.len() > 20_000 { return .None }
+    let lines = diagram_lines(src)
+    if lines.is_empty() { return .None }
+    let head: view str = lines[0]
+    let d = if head.starts_with("sequenceDiagram") { sequence(src, k, w, room) }
+        else if tail_of(head, "pie") is .Some(_) { pie(src, k, w) }
+        else if head.starts_with("classDiagram") { classes(src, k, w, room) }
+        else if head.starts_with("stateDiagram") { state_chart(src, k, w, room) }
+        else if mermaid.may_draw(src) { flowchart(src, k, w, room) }
+        else { .None }
+    if d is .Some(q) && (q.w < 4.0 || q.h < 4.0 || q.w > 6000.0 || q.h > 6000.0) { return .None }
+    d
+}
+
+/// The picture of `src` for a column `room` wide next to text of `size`. Width 0 when there is none.
+fn Arts.get(mut a: Arts, host: u64, src: str, hash: u64, room: f32, size: f32) -> (ui.ImageId, f32, f32) needs { ui.WindowHost, Native } {
+    a.clock += 1
+    let at = room * 64.0 + size
+    for i in 0..a.all.len() {
+        if a.all[i].hash == hash && a.all[i].room == at {
+            a.all[i].used = a.clock
+            return (a.all[i].id, a.all[i].w, a.all[i].h)
+        }
+    }
+    if a.widths.adv.is_empty() {
+        let t: Vec<f32> = std.Vec.filled(1024, 0.0)
+        if Native.text_table(mut t) == 1024 { a.widths.adv = move t }
+    }
+    let k = size / 17.0
+    let made = Plate { hash, room: at, used: a.clock }
+    if draw_mermaid(src, a.inks, a.widths, room / k) is .Some(d) {
+        k = std.num.min(k, room / d.w)
+        // Past this the words cannot be read, so the source says more.
+        if k >= 0.42 * size / 17.0 {
+            let px = std.num.min(2.0 * k, 8000.0 / d.h)
+            let w = (d.w * px).ceil().to_u64()
+            let h = (d.h * px).ceil().to_u64()
+            let buf: Vec<u8> = std.Vec.filled(w * h * 4, 0)
+            if Native.draw(d.ops, d.text, w, h, px, a.inks.bg, mut buf) == 1 {
+                let raw = ui.WindowHost.image(host, 0, buf, w, h)
+                if raw != 0 {
+                    made.id = ui.ImageId { raw: raw.to_u32() }
+                    made.w = w.to_f32() / 2.0
+                    made.h = h.to_f32() / 2.0
+                    made.bytes = w * h * 4
+                }
+            }
+        }
+    }
+    // The same source at another width is stale; past the limits the longest unseen goes.
+    let i: u64 = 0
+    while i < a.all.len() {
+        if a.all[i].hash == hash { a.drop(host, i) } else { i += 1 }
+    }
+    while a.all.len() > 0 {
+        let sum = made.bytes
+        let old: u64 = 0
+        for j in 0..a.all.len() {
+            sum += a.all[j].bytes
+            if a.all[j].used < a.all[old].used { old = j }
+        }
+        if a.all.len() < ARTS_MAX && sum <= ARTS_BYTES { break }
+        a.drop(host, old)
+        a.gen += 1
+    }
+    let out = (made.id, made.w, made.h)
+    a.all.push(move made)
+    out
+}
+
+priv fn Arts.drop(mut a: Arts, host: u64, i: u64) needs { ui.WindowHost } {
+    if a.all[i].w > 0.0 { ui.WindowHost.release_image(host, a.all[i].id.raw.to_u64()) }
+    let _ = try a.all.remove(i)
+}
+
+/// Gives back everything this note keeps on the GPU, before the note goes.
+fn Kit.free(mut k: Kit, host: u64) needs { ui.WindowHost } {
+    for x in k.arts.all { if x.w > 0.0 { ui.WindowHost.release_image(host, x.id.raw.to_u64()) } }
+    k.arts.all.clear()
+    for p in k.pics { if p.w > 0.0 { ui.WindowHost.release_image(host, p.id.raw.to_u64()) } }
+    k.pics.clear()
+}

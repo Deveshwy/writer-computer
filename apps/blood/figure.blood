@@ -1,0 +1,138 @@
+/// Blocks shown as what they mean: `$$` math and mermaid diagrams. The caret inside brings back the source.
+namespace writer
+
+/// The block around a line: its fences, and whether it can be shown as a figure.
+@derive(Copy)
+pub struct Span {
+    pub rev: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    pub first: u64 = 0
+    pub last: u64 = 0
+    /// 0 plain source, 1 math, 2 diagram.
+    pub kind: u8 = 0
+    pub hash: u64 = 0
+}
+
+priv fn mix_in(h: u64, t: str) -> u64 {
+    let v = h
+    for i in 0..t.len() { v = (v ^ t.byte(i).to_u64()).wrapping_mul(0x100_0000_01B3) }
+    (v ^ 10).wrapping_mul(0x100_0000_01B3)
+}
+
+/// Finds the block line `i` belongs to, remembered until the text changes.
+fn Kit.span_at(mut k: Kit, d: Doc, i: u64) -> Span {
+    if k.span.rev == d.rev && i >= k.span.first && i <= k.span.last { return k.span }
+    if !k.spans.is_empty() && (k.spans[0].rev != d.rev || k.spans.len() > 16) { k.spans.clear() }
+    for s in k.spans {
+        if i >= s.first && i <= s.last {
+            k.span = s
+            return s
+        }
+    }
+    let n = d.lines.len()
+    let first = i
+    while first > 0 && (d.lines[first].state == MATH || d.lines[first].state >= FENCE) { first -= 1 }
+    let last = first
+    while last + 1 < n && (d.lines[last + 1].state == MATH || d.lines[last + 1].state >= FENCE) { last += 1 }
+    let s = Span { rev: d.rev, first, last }
+    let open: view str = d.lines[first].text
+    let b = classify(0, open)
+    let closed = next_state(d.lines[last].state, d.lines[last].text) == 0
+    if b.quote == 0 && closed {
+        if b.kind == .Math { s.kind = 1 }
+        if b.kind == .Fence && last > first + 1 && fence_lang(open) == "mermaid" { s.kind = 2 }
+    }
+    if s.kind != 0 {
+        s.hash = 0xCBF2_9CE4_8422_2325
+        for q in first..=last { s.hash = mix_in(s.hash, d.lines[q].text) }
+    }
+    k.span = s
+    k.spans.push(s)
+    s
+}
+
+/// Says how line `i` of a block is shown, as part of its layout key: 0 source, 1 source because the
+/// caret is inside, otherwise a mark of what the figure shows.
+fn Kit.figure_key(mut k: Kit, d: Doc, i: u64) -> u64 {
+    let s = k.span_at(d, i)
+    if s.kind == 0 { return 0 }
+    if d.touches(s.first, s.last) { return 1 }
+    let h = if s.kind == 2 { s.hash ^ k.arts.touch(s.hash).wrapping_mul(0x9E37_79B9) } else { s.hash }
+    2 + ((h ^ (h >> 24)) & 0x3F_FFFF) * 4
+}
+
+/// The TeX between the `$$` of a block.
+priv fn math_source(d: Doc, s: Span) -> str {
+    let out: str = ""
+    for i in s.first..=s.last {
+        out.push(d.lines[i].text)
+        out.push("\n")
+    }
+    let a = out.find("$$$$") ?? 0
+    let t: view str = out[a + 2..]
+    let body = t.trim_end_view()
+    let e: view str = if body.ends_with("$$$$") { body[..body.len() - 2] } else { body }
+    e.to_owned()
+}
+
+/// Fills `lay` with the figure of the block. False leaves the line to show its source.
+fn figure(d: Doc, mut kit: Kit, lk: Look, i: u64, mut lay: Lay) -> bool needs { ui.WindowHost, Native } {
+    let s = kit.span_at(d, i)
+    let n = d.lines[i].text.len()
+    if s.kind == 1 {
+        if !kit.math.open(lk.host) { return false }
+        let src = math_source(d, s)
+        let em = kit.math_em(lk.host, lk.faces.regular, lk.size)
+        let .Some(set) = typeset(mut kit.math, src, em, true) else { return false }
+        if set.w > lk.width {
+            let k = lk.width / set.w
+            if k < 0.5 { return false }
+            let .Some(less) = typeset(mut kit.math, src, em * k * 0.995, true) else { return false }
+            set = move less
+        }
+        lay.block = Block { kind: .Math }
+        if i > s.first {
+            hidden(n, mut lay)
+            return true
+        }
+        let pad = round_px(lk.size * 0.45)
+        let up = set.asc.ceil()
+        let h = pad * 2.0 + up + set.desc.ceil()
+        let x = half_px((lk.width - set.w) / 2.0)
+        lay.inset = x
+        lay.runs.push(Run { a: 0, b: n.to_u32(), x, w: set.w, top: pad + up - set.asc, tall: set.asc + set.desc, size: em, face: lk.faces.regular, ink: 0, style: S_MATH, art: 1 })
+        lay.sets.push(move set)
+        lay.rows.push(Row { a: 0, b: n.to_u32(), x, y: 0.0, h, r0: 0, r1: 1 })
+        lay.h = h
+        return true
+    }
+    if s.kind == 2 {
+        let src: str = ""
+        for q in s.first + 1..s.last {
+            src.push(d.lines[q].text)
+            src.push("\n")
+        }
+        let (id, w, h) = kit.arts.get(lk.host, src, s.hash, lk.width, lk.size)
+        if w == 0.0 { return false }
+        lay.block = Block { kind: .Math }
+        if i > s.first {
+            hidden(n, mut lay)
+            return true
+        }
+        let pad = round_px(lk.size * 0.4)
+        lay.inset = half_px((lk.width - w) / 2.0)
+        lay.image_id = id
+        lay.image_y = pad
+        lay.image_w = w
+        lay.image_h = h
+        lay.h = (h + pad * 2.0).ceil()
+        lay.rows.push(Row { a: 0, b: n.to_u32(), x: lay.inset, y: 0.0, h: lay.h, r0: 0, r1: 0 })
+        return true
+    }
+    false
+}
+
+/// A line whose block is drawn by its first line. It keeps a sliver of height, as 0 means unmeasured.
+priv fn hidden(n: u64, mut lay: Lay) {
+    lay.rows.push(Row { a: 0, b: n.to_u32(), x: 0.0, y: 0.0, h: 0.001, r0: 0, r1: 0 })
+    lay.h = 0.001
+}

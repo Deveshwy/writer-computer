@@ -1,0 +1,49 @@
+/// Opens the window and runs until it closes.
+namespace writer
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.sys.Host } {
+        provide { Native } {
+            let args = std.os.args()
+            if args.len() > 4 && args[0] == "--shot" {
+                shot(args)
+                return
+            }
+            if args.len() > 3 && args[0] == "--bench" {
+                provide { Meter } { bench(args) }
+                return
+            }
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            r.set_fonts(all_fonts())
+            let a = App { live: true }
+            a.load(args)
+            let fd = Native.events_fd()
+            let host: u64 = 0
+            while r.next(mut a, |a, mut sh| shell(a, fd, mut sh), |_, a, mut v| draw(a, mut v), |mut a, move m, mut cmds| a.update(move m, mut cmds)) {
+                let h = r.window_handle(ui.app.MAIN)
+                if h != host {
+                    host = h
+                    if h != 0 { let _ = r.send(mut a, ui.app.MAIN, .Start(h), |mut a, move m, mut cmds| a.update(move m, mut cmds)) }
+                }
+            }
+        }
+    }
+}
+
+pub fn shell(a: App, fd: i32, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let kind = ui.app.WindowKind.Standard {
+        initial_size: ui.app.Size { w: a.w, h: a.h }, min: .Some(ui.app.Size { w: 560.0, h: 360.0 })
+        toolbar: .Unified { sidebar_w: if a.solid { 0.0 } else if a.cfg.sidebar || a.now - a.shut < 600000000 { a.cfg.side_w } else { 0.0 } }, close: .Ask, tabbed: true
+    }
+    let title = if a.notes.is_empty() { "Writer" } else { note_title(a.notes[a.cur]) }
+    sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec { kind, theme: if a.pal.dark { .Dark } else { .Light }, capacity: 1024 })
+    sh.on_close(.Quit)
+    sh.on_change({ i => .Win { w: i.w, h: i.h, focused: i.focused } })
+    sh.on_quit(.Quit)
+    sh.fd(fd, .Native)
+    if a.focused && a.typing_here && a.blinks < 20 && a.ready { sh.at("blink", a.blink_at, .Blink) }
+    if a.scroll_ink > 0.0 { sh.at("fade", a.scroll_until, .Fade) }
+    if a.dragging && (a.drag_y < DRAG_EDGE || a.drag_y > a.ed_h() - DRAG_EDGE) { sh.every("drag", std.time.millis(30), .DragTick) }
+    if a.carry_pull() != 0.0 { sh.every("carry", std.time.millis(16), .CarryTick) }
+}

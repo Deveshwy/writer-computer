@@ -1,0 +1,474 @@
+/// Sequence and pie diagrams: Mermaid source to a drawing.
+namespace writer
+
+struct Actor { id: str, name: Vec<str>, person: bool = false, x: f32 = 0.0, w: f32 = 0.0 }
+
+/// 0 message, 1 note, 2 frame opens, 3 frame divides, 4 frame closes, 5 activate, 6 deactivate.
+struct Beat {
+    kind: u32 = 0
+    a: u64 = 0
+    b: u64 = 0
+    rows: Vec<str> = []
+    tag: str = ""
+    dashed: bool = false
+    /// 0 none, 1 filled, 2 cross, 3 open.
+    head: u32 = 1
+    both: bool = false
+    /// Note side: 0 over, 1 left, 2 right.
+    side: u32 = 0
+    /// Message opens or closes a bar: 1 opens on the target, 2 closes on the sender.
+    bar: u32 = 0
+}
+
+priv fn actor(mut all: Vec<Actor>, id: str) -> u64 {
+    for i in 0..all.len() { if all[i].id == id { return i } }
+    all.push(Actor { id: id.clone(), name: [entities(id)] })
+    all.len() - 1
+}
+
+const ARROWS: [(str, bool, u32, bool); 10] = [
+    ("<<-->>", true, 1, true), ("<<->>", false, 1, true), ("-->>", true, 1, false), ("->>", false, 1, false), ("--x", true, 2, false),
+    ("-x", false, 2, false), ("--)", true, 3, false), ("-)", false, 3, false), ("-->", true, 0, false), ("->", false, 0, false)
+]
+
+/// The first arrow in a message line: where it is and which.
+priv fn find_arrow(t: str) -> Option<(u64, u64)> {
+    let end = t.find(":") ?? t.len()
+    let best: Option<(u64, u64)> = .None
+    for i in 0..ARROWS.len() {
+        let at = t.find(ARROWS[i].0) ?? t.len()
+        if at == 0 || at >= end { continue }
+        if best is .Some(b) {
+            if at > b.0 || (at == b.0 && ARROWS[i].0.len() <= ARROWS[b.1].0.len()) { continue }
+        }
+        best = .Some((at, i))
+    }
+    best
+}
+
+fn sequence(src: str, k: Inks, w: Widths, room: f32) -> Option<Draw> {
+    let lines = diagram_lines(src)
+    let who: Vec<Actor> = []
+    let beats: Vec<Beat> = []
+    let numbered = false
+    let title: str = ""
+    let open: Vec<bool> = []
+    for li in 1..lines.len() {
+        let t: view str = lines[li]
+        let line: str = t.to_owned()
+        for lead in ["create ", "destroy "] { if line.starts_with(lead) { let r: view str = line[lead.len()..]; line = r.to_owned() } }
+        if tail_of(line, "participant") is .Some(r) {
+            let (id, name) = cut_at(r, " as ") ?? (r.clone(), r.clone())
+            let i = actor(mut who, id)
+            who[i].name = w.wrap(entities(unquote(name)), T_BOX, MED, 150.0)
+            continue
+        }
+        if tail_of(line, "actor") is .Some(r) {
+            let (id, name) = cut_at(r, " as ") ?? (r.clone(), r.clone())
+            let i = actor(mut who, id)
+            who[i].name = w.wrap(entities(unquote(name)), T_BOX, MED, 150.0)
+            who[i].person = true
+            continue
+        }
+        if line == "autonumber" || line.starts_with("autonumber ") { numbered = true; continue }
+        if tail_of(line, "title") is .Some(r) { title = r; continue }
+        if line.starts_with("title:") { let r: view str = line[6..]; title = r.trim(); continue }
+        if tail_of(line, "activate") is .Some(r) { beats.push(Beat { kind: 5, a: actor(mut who, r) }); continue }
+        if tail_of(line, "deactivate") is .Some(r) { beats.push(Beat { kind: 6, a: actor(mut who, r) }); continue }
+        if line == "destroy" || line.starts_with("link ") || line.starts_with("links ") || line.starts_with("acc") { continue }
+        let framed = false
+        for word in ["loop", "alt", "opt", "par", "critical", "break", "rect", "box"] {
+            if tail_of(line, word) is .Some(r) {
+                // Colored bands and participant boxes only group, so they stay invisible.
+                let quiet = word == "rect" || word == "box"
+                open.push(!quiet)
+                if !quiet { beats.push(Beat { kind: 2, tag: word.clone(), rows: [entities(r)] }) }
+                framed = true
+            }
+        }
+        if framed { continue }
+        for word in ["else", "and", "option"] {
+            if tail_of(line, word) is .Some(r) {
+                beats.push(Beat { kind: 3, rows: [entities(r)] })
+                framed = true
+            }
+        }
+        if framed { continue }
+        if line == "end" {
+            if open.is_empty() { return .None }
+            if open[open.len() - 1] { beats.push(Beat { kind: 4 }) }
+            open.truncate(open.len() - 1)
+            continue
+        }
+        if line.starts_with("Note ") || line.starts_with("note ") {
+            let .Some(p) = cut_at(line, ":") else { return .None }
+            let head: view str = p.0[5..]
+            let h = head.trim()
+            let side: u32 = if h.starts_with("left of ") { 1 } else if h.starts_with("right of ") { 2 } else if h.starts_with("over ") { 0 } else { return .None }
+            let skip: u64 = if side == 1 { 8 } else if side == 2 { 9 } else { 5 }
+            let of: view str = h[skip..]
+            let (x, y) = cut_at(of, ",") ?? (of.trim(), of.trim())
+            let a = actor(mut who, x)
+            let b = actor(mut who, y)
+            beats.push(Beat { kind: 1, a: std.num.min(a, b), b: std.num.max(a, b), side, rows: w.wrap(entities(p.1), T_LINE, REG, 180.0) })
+            continue
+        }
+        let .Some(f) = find_arrow(line) else { return .None }
+        let (sign, dashed, head, both) = ARROWS[f.1]
+        let from: str = line[..f.0].trim()
+        let rest: str = line[f.0 + sign.len()..].trim()
+        let (to, label) = cut_at(rest, ":") ?? (rest.clone(), "")
+        let bar: u32 = if to.starts_with("+") { 1 } else if to.starts_with("-") { 2 } else { 0 }
+        if bar > 0 { let q: view str = to[1..]; to = q.trim() }
+        if to.is_empty() || from.is_empty() { return .None }
+        let a = actor(mut who, from)
+        let b = actor(mut who, to)
+        beats.push(Beat { a, b, rows: if label.is_empty() { [] } else { w.wrap(entities(label), T_LINE, REG, 230.0) }, dashed, head, both, bar })
+    }
+    if who.is_empty() || !open.is_empty() || who.len() > 40 { return .None }
+
+    // Across: every pair of lifelines stands as far apart as the words between them need.
+    let n = who.len()
+    for i in 0..n { who[i].w = std.num.max(widest(w, who[i].name, T_BOX, MED) + 32.0, 72.0) }
+    let need: Vec<(u64, u64, f32)> = []
+    for i in 1..n { need.push((i - 1, i, (who[i - 1].w + who[i].w) / 2.0 + 28.0)) }
+    let left: f32 = who[0].w / 2.0
+    let right: f32 = who[n - 1].w / 2.0
+    for b in beats {
+        let tw = widest(w, b.rows, T_LINE, REG)
+        if b.kind == 0 {
+            if b.a == b.b {
+                let q = tw + 44.0
+                if b.a + 1 < n { need.push((b.a, b.a + 1, q)) } else { right = std.num.max(right, q) }
+            } else { need.push((std.num.min(b.a, b.b), std.num.max(b.a, b.b), tw + if numbered { 52.0 } else { 34.0 })) }
+        }
+        if b.kind == 1 {
+            let q = tw + 34.0
+            if b.side == 2 { if b.a + 1 < n { need.push((b.a, b.a + 1, q + 8.0)) } else { right = std.num.max(right, q) } }
+            else if b.side == 1 { if b.a > 0 { need.push((b.a - 1, b.a, q + 8.0)) } else { left = std.num.max(left, q) } }
+            else if b.a == b.b {
+                if b.a > 0 { need.push((b.a - 1, b.a, q / 2.0 + 12.0)) } else { left = std.num.max(left, q / 2.0) }
+                if b.a + 1 < n { need.push((b.a, b.a + 1, q / 2.0 + 12.0)) } else { right = std.num.max(right, q / 2.0) }
+            } else { need.push((b.a, b.b, q - 40.0)) }
+        }
+    }
+    let frames = false
+    for b in beats { if b.kind == 2 { frames = true } }
+    let margin: f32 = if frames { 18.0 } else { 2.0 }
+    who[0].x = left + margin
+    for i in 1..n {
+        let x = who[i - 1].x
+        for q in need { if q.1 == i { x = std.num.max(x, who[q.0].x + q.2) } }
+        who[i].x = x
+    }
+    // A short diagram breathes: lifelines spread a little when there is room.
+    let wide = who[n - 1].x + right + margin
+    if n > 1 && wide < room * 0.72 {
+        let add = std.num.min((room * 0.72 - wide) / (n - 1).to_f32(), 46.0)
+        for i in 0..n { who[i].x += add * i.to_f32() }
+    }
+    let d = Draw { w: who[n - 1].x + right + margin }
+
+    // Down
+    let y: f32 = 2.0
+    if !title.is_empty() {
+        d.word(title, d.w / 2.0, y + 9.0, 14.5, SEMI, 1.0, k.fg)
+        y += 34.0
+    }
+    let head_h: f32 = 0.0
+    for a in who { head_h = std.num.max(head_h, a.name.len().to_f32() * T_BOX * 1.3 + if a.person { 32.0 } else { 18.0 }) }
+    let head_y = y
+    y += head_h + 14.0
+    let line_y = head_y + head_h
+
+    // Bars and frames are found first, as they lie under the lines.
+    let ys: Vec<f32> = []
+    for b in beats {
+        let th = b.rows.len().to_f32() * T_LINE * 1.3
+        match b.kind {
+            0 => {
+                y += if b.rows.is_empty() { 16.0 } else { th + 9.0 }
+                ys.push(y)
+                y += if b.a == b.b { 26.0 } else { 9.0 }
+            }
+            1 => {
+                y += 8.0
+                ys.push(y)
+                y += th + 14.0 + 6.0
+            }
+            2 => {
+                y += 8.0
+                ys.push(y)
+                y += 26.0
+            }
+            3 => {
+                y += 10.0
+                ys.push(y)
+                y += if b.rows[0].is_empty() { 6.0 } else { 22.0 }
+            }
+            4 => {
+                y += 8.0
+                ys.push(y)
+                y += 6.0
+            }
+            _ => { ys.push(y) }
+        }
+    }
+    let foot = y + 10.0
+    d.h = foot + 2.0
+
+    // Frames, outer ones first
+    let level: u64 = 0
+    for at in 0..beats.len() {
+        if beats[at].kind == 4 && level > 0 { level -= 1 }
+        if beats[at].kind != 2 { continue }
+        let left: u64 = 1
+        let i = at
+        while left > 0 && i + 1 < beats.len() {
+            i += 1
+            if beats[i].kind == 2 { left += 1 }
+            if beats[i].kind == 4 { left -= 1 }
+        }
+        let inset = level.to_f32() * 6.0 + 1.0
+        d.rect(inset, ys[at], d.w - inset * 2.0, ys[i] - ys[at], 8.0)
+        d.both(k.wash(), k.edge(), 1.0)
+        level += 1
+    }
+    // Lifelines
+    for a in who {
+        d.move_to(p2(half_px(a.x), line_y))
+        d.line_to(p2(half_px(a.x), foot))
+        d.dash(k.edge(), 1.0, 4.0, 4.0)
+    }
+    // Activity bars
+    let bars: Vec<(u64, f32)> = []
+    let spans: Vec<(u64, f32, f32, u64)> = []
+    for i in 0..beats.len() {
+        let b: view Beat = beats[i]
+        let on: Option<u64> = if b.kind == 5 { .Some(b.a) } else if b.kind == 0 && b.bar == 1 { .Some(b.b) } else { .None }
+        let off: Option<u64> = if b.kind == 6 || (b.kind == 0 && b.bar == 2) { .Some(b.a) } else { .None }
+        if on is .Some(a) { bars.push((a, ys[i])) }
+        if off is .Some(a) {
+            let j = bars.len()
+            while j > 0 {
+                j -= 1
+                if bars[j].0 == a {
+                    let level: u64 = 0
+                    for q in 0..j { if bars[q].0 == a { level += 1 } }
+                    spans.push((a, bars[j].1, ys[i], level))
+                    let _ = try bars.remove(j)
+                    break
+                }
+            }
+        }
+    }
+    for b in bars { spans.push((b.0, b.1, foot - 6.0, 0)) }
+    for (a, y0, y1, level) in spans {
+        d.rect(who[a].x - 4.0 + level.to_f32() * 4.0, y0 - 1.0, 8.0, std.num.max(y1 - y0 + 2.0, 10.0), 3.0)
+        d.both(k.tint(), k.accent, 1.0)
+    }
+    // Heads
+    for a in who {
+        let mid = head_y + head_h / 2.0
+        if a.person {
+            let top = head_y + head_h - a.name.len().to_f32() * T_BOX * 1.3 - 30.0
+            d.oval(a.x - 4.5, top + 1.0, 9.0, 9.0)
+            d.stroke(k.quiet(), 1.4)
+            d.move_to(p2(a.x - 8.5, top + 22.0))
+            d.curve_to(p2(a.x - 8.5, top + 11.0), p2(a.x + 8.5, top + 11.0), p2(a.x + 8.5, top + 22.0))
+            d.shut()
+            d.stroke(k.quiet(), 1.4)
+            d.words(a.name, a.x, head_y + head_h - a.name.len().to_f32() * T_BOX * 0.65 - 2.0, T_BOX, MED, 1.0, k.fg)
+        } else {
+            d.rect(half_px(a.x - a.w / 2.0) + 0.5, head_y + 0.5, half_px(a.w) - 1.0, head_h - 1.0, 8.0)
+            d.both(k.box(), k.edge(), 1.0)
+            d.words(a.name, a.x, mid, T_BOX, MED, 1.0, k.fg)
+        }
+    }
+    // Frame labels
+    let depth: u64 = 0
+    for i in 0..beats.len() {
+        let b: view Beat = beats[i]
+        if b.kind == 2 {
+            let x = depth.to_f32() * 6.0 + 11.0
+            depth += 1
+            let tw = w.of(b.tag, 11.0, SEMI)
+            let all = tw + 14.0 + w.of(b.rows[0], 11.5, REG)
+            d.rect(x - 4.0, ys[i] + 5.0, all, 16.0, 4.0)
+            d.fill(k.wash())
+            d.word(b.tag, x, ys[i] + 13.0, 11.0, SEMI, 0.0, k.accent)
+            d.word(b.rows[0], x + tw + 8.0, ys[i] + 13.0, 11.5, REG, 0.0, k.quiet())
+        }
+        if b.kind == 3 {
+            let x = (depth - std.num.min(depth, 1)).to_f32() * 6.0
+            d.move_to(p2(x + 1.0, ys[i]))
+            d.line_to(p2(d.w - x - 1.0, ys[i]))
+            d.dash(k.edge(), 1.0, 4.0, 4.0)
+            if !b.rows[0].is_empty() {
+                d.rect(x + 7.0, ys[i] + 5.0, w.of(b.rows[0], 11.5, REG) + 8.0, 16.0, 4.0)
+                d.fill(k.wash())
+            }
+            d.word(b.rows[0], x + 11.0, ys[i] + 13.0, 11.5, REG, 0.0, k.quiet())
+        }
+        if b.kind == 4 && depth > 0 { depth -= 1 }
+    }
+    // Messages and notes
+    let count: u64 = 0
+    for i in 0..beats.len() {
+        let b: view Beat = beats[i]
+        let y0 = half_px(ys[i])
+        if b.kind == 1 {
+            let tw = widest(w, b.rows, T_LINE, REG) + 22.0
+            let th = b.rows.len().to_f32() * T_LINE * 1.3 + 12.0
+            let (ax, bx) = (who[b.a].x, who[b.b].x)
+            let x = if b.side == 1 { ax - 10.0 - tw } else if b.side == 2 { ax + 10.0 } else { (ax + bx) / 2.0 - tw / 2.0 }
+            if b.side == 0 && b.a != b.b {
+                x = std.num.min(x, ax - 14.0)
+                tw = std.num.max(tw, bx - ax + 28.0)
+            }
+            d.rect(half_px(x) + 0.5, y0 + 0.5, half_px(tw), th, 5.0)
+            d.both(k.tint(), blend(k.bg, k.accent, 0.4), 1.0)
+            d.words(b.rows, x + tw / 2.0, y0 + 0.5 + th / 2.0, T_LINE, REG, 1.0, k.tone(0.85))
+            continue
+        }
+        if b.kind != 0 { continue }
+        count += 1
+        let ink = k.line()
+        let hw: f32 = 4.0
+        let busy_a = false
+        let busy_b = false
+        for s in spans {
+            if ys[i] >= s.1 - 0.5 && ys[i] <= s.2 + 0.5 {
+                if s.0 == b.a { busy_a = true }
+                if s.0 == b.b { busy_b = true }
+            }
+        }
+        let th = b.rows.len().to_f32() * T_LINE * 1.3
+        let xa = who[b.a].x
+        let xb = who[b.b].x
+        if b.a == b.b {
+            let x = xa + if busy_a { hw } else { 0.0 }
+            d.move_to(p2(x, y0))
+            d.line_to(p2(xa + 22.0, y0))
+            d.curve_to(p2(xa + 34.0, y0), p2(xa + 34.0, y0 + 18.0), p2(xa + 22.0, y0 + 18.0))
+            d.line_to(p2(x + 5.0, y0 + 18.0))
+            if b.dashed { d.dash(ink, 1.25, 4.0, 3.5) } else { d.stroke(ink, 1.25) }
+            if b.head == 1 { d.head(p2(x + 1.0, y0 + 18.0), p2(-1.0, 0.0), ink) } else if b.head == 3 { d.vee(p2(x + 1.0, y0 + 18.0), p2(-1.0, 0.0), ink, 1.25) }
+            d.words(b.rows, xa + 10.0, y0 - th / 2.0 - 3.0, T_LINE, REG, 0.0, k.tone(0.85))
+        } else {
+            let s: f32 = if xb > xa { 1.0 } else { -1.0 }
+            let x0 = xa + s * if busy_a { hw } else { 0.0 }
+            let x1 = xb - s * if busy_b { hw + 0.5 } else { 0.5 }
+            let u = p2(s, 0.0)
+            let gap: f32 = if b.head == 1 { 5.0 } else if b.head == 2 { 15.0 } else { 0.0 }
+            d.move_to(p2(x0 + if b.both { s * gap } else { 0.0 }, y0))
+            d.line_to(p2(x1 - s * gap, y0))
+            if b.dashed { d.dash(ink, 1.25, 4.0, 3.5) } else { d.stroke(ink, 1.25) }
+            if b.head == 1 { d.head(p2(x1, y0), u, ink) }
+            if b.head == 2 { d.cross(p2(x1 - s * 7.0, y0), k.accent) }
+            if b.head == 3 { d.vee(p2(x1, y0), u, ink, 1.25) }
+            if b.both { d.head(p2(x0, y0), p2(-s, 0.0), ink) }
+            d.words(b.rows, (x0 + x1) / 2.0 + if numbered { 6.0 * s } else { 0.0 }, y0 - th / 2.0 - 3.5, T_LINE, REG, 1.0, k.tone(0.85))
+        }
+        if numbered {
+            let t = "$count"
+            d.oval(xa - 8.0, y0 - 8.0, 16.0, 16.0)
+            d.both(k.accent, k.bg, 1.5)
+            d.word(t, xa, y0, 10.0, SEMI, 1.0, 0xFFFFFF)
+        }
+    }
+    .Some(d)
+}
+
+// ---- Pie
+
+priv fn number(t: str) -> Option<f32> {
+    let v: f32 = 0.0
+    let part: f32 = 0.0
+    let s = t.trim()
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            if part > 0.0 { v += (c - '0').to_f32() * part; part /= 10.0 } else { v = v * 10.0 + (c - '0').to_f32() }
+        } else if c == '.' && part == 0.0 { part = 0.1 } else { return .None }
+    }
+    .Some(v)
+}
+
+fn pie(src: str, k: Inks, w: Widths) -> Option<Draw> {
+    let lines = diagram_lines(src)
+    let title: str = ""
+    let values = false
+    let parts: Vec<(str, f32)> = []
+    for i in 0..lines.len() {
+        let t: str = lines[i].clone()
+        if i == 0 {
+            let r = tail_of(t, "pie") ?? ""
+            t = r
+            if tail_of(t, "showData") is .Some(q) { values = true; t = q }
+            if t.is_empty() { continue }
+        }
+        if tail_of(t, "title") is .Some(r) { title = entities(r); continue }
+        if t == "showData" { values = true; continue }
+        if !t.starts_with("\"") { return .None }
+        let .Some(p) = cut_at(t[1..], "\"") else { return .None }
+        let name: str = p.0
+        if !p.1.starts_with(":") { return .None }
+        let at = ("", p.1[1..].trim())
+        let .Some(v) = number(at.1) else { return .None }
+        if v > 0.0 { parts.push((entities(name), v)) }
+    }
+    if parts.is_empty() || parts.len() > 40 { return .None }
+    let total: f32 = 0.0
+    for p in parts { total += p.1 }
+    let r: f32 = 88.0
+    let row: f32 = 25.0
+    let top: f32 = if title.is_empty() { 4.0 } else { 38.0 }
+    let body = std.num.max(r * 2.0, parts.len().to_f32() * row)
+    let name_w: f32 = 0.0
+    let last_w: f32 = 0.0
+    let shares: Vec<str> = []
+    for p in parts {
+        name_w = std.num.max(name_w, w.of(p.0, T_BOX, REG))
+        let tenths = (p.1 / total * 1000.0 + 0.5).to_u64()
+        let whole = tenths / 10
+        let rest = tenths % 10
+        let s: str = if rest == 0 { "$whole%" } else { "$whole.$rest%" }
+        if values {
+            let n = (p.1 * 100.0 + 0.5).to_u64()
+            let a = n / 100
+            let b = n % 100
+            s = if b == 0 { "$a  ·  $s" } else if b % 10 == 0 { "$a.${b / 10}  ·  $s" } else if b < 10 { "$a.0$b  ·  $s" } else { "$a.$b  ·  $s" }
+        }
+        last_w = std.num.max(last_w, w.of(s, T_BOX, REG))
+        shares.push(s)
+    }
+    let d = Draw {}
+    let list_x = r * 2.0 + 44.0
+    d.w = list_x + 20.0 + name_w + 28.0 + last_w + 4.0
+    d.h = top + body + 6.0
+    d.word(title, d.w / 2.0, 12.0, 14.5, SEMI, 1.0, k.fg)
+    let c = p2(r + 2.0, top + body / 2.0)
+    let turn: f32 = 6.2831855
+    let a: f32 = 0.0 - turn / 4.0
+    for i in 0..parts.len() {
+        let b = a + parts[i].1 / total * turn
+        d.move_to(c)
+        d.arc(c, r, a, b)
+        d.shut()
+        // Slices are parted by the page itself.
+        d.step(10.0, [k.series(i).to_f32(), 1.0])
+        if parts.len() > 1 { d.stroke(k.bg, 2.5) } else { d.step(11.0, []) }
+        a = b
+        let y = top + body / 2.0 + (i.to_f32() - (parts.len() - 1).to_f32() / 2.0) * row
+        d.oval(list_x, y - 5.0, 10.0, 10.0)
+        d.fill(k.series(i))
+        d.word(parts[i].0, list_x + 20.0, y, T_BOX, REG, 0.0, k.fg)
+        d.word(shares[i], d.w - 4.0, y, T_BOX, REG, 2.0, k.quiet())
+    }
+    // An open middle keeps the slices light.
+    d.oval(c.x - r * 0.56, c.y - r * 0.56, r * 1.12, r * 1.12)
+    d.fill(k.bg)
+    .Some(d)
+}

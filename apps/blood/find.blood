@@ -1,0 +1,70 @@
+/// Search in one document. Hits stay in order, and an edit searches only the lines it touched.
+namespace writer
+
+/// Every occurrence of `what`, which must fit on one line.
+pub fn find_all(d: Doc, what: str, exact: bool) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    find_in(d, what, exact, 0, d.lines.len(), mut out)
+    out
+}
+
+/// Adds the occurrences in lines `from..to` to `out`.
+pub fn find_in(d: Doc, what: str, exact: bool, from: u64, to: u64, mut out: Vec<Pos>) {
+    let n = what.len()
+    if n == 0 { return }
+    for i in from..to {
+        let t: view str = d.lines[i].text
+        let j: u64 = 0
+        while j + n <= t.len() {
+            j = if exact { std.text.find_from(t, what, j) ?? t.len() } else { std.text.find_fold_from(t, what, j) ?? t.len() }
+            if j >= t.len() { break }
+            // Not the "e" of an accented letter, nor one face of a family.
+            let part = (j + n < t.len() && class_at(t, j + n) == .Joined) || (j >= 3 && has_at(t, j - 3, "\u{200D}"))
+            if !part { out.push(pos(i, j)) }
+            j += n
+        }
+    }
+}
+
+/// Index of the first hit at or after `p`.
+pub fn hit_from(hits: Vec<Pos>, p: Pos) -> u64 {
+    let lo: u64 = 0
+    let hi = hits.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if hits[m] < p { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+
+/// Brings the hits up to date with the query and the text.
+pub fn Find.update(mut f: Find, d: Doc) {
+    let q = f.q.value.clone()
+    let known = f.born == d.born && f.rev != std.u64.MAX
+    if known && f.rev == d.rev && f.of == q { return }
+    let kept: Option<Kept> = if known && f.of == q { d.since(f.rev) } else { .None }
+    let out: Vec<Pos> = []
+    if kept is .Some(k) && k.lo + k.tail <= d.lines.len() {
+        let n = d.lines.len()
+        let was = f.lines
+        let a = hit_from(f.hits, pos(k.lo, 0))
+        let b = hit_from(f.hits, pos(was - k.tail, 0))
+        out.reserve(f.hits.len() + 8)
+        for i in 0..a { out.push(f.hits[i]) }
+        find_in(d, q, false, k.lo, n - k.tail, mut out)
+        for i in b..f.hits.len() { out.push(pos(f.hits[i].line + n - was, f.hits[i].col)) }
+    } else if known && f.rev == d.rev && !f.of.is_empty() && q.starts_with(f.of) && q.len() > f.of.len() && q.byte(f.of.len()) < 0x80 {
+        // A longer query can only match in lines the shorter one matched.
+        let last = std.u64.MAX
+        for h in f.hits {
+            if h.line == last { continue }
+            last = h.line
+            find_in(d, q, false, last, last + 1, mut out)
+        }
+    } else { find_in(d, q, false, 0, d.lines.len(), mut out) }
+    f.hits = move out
+    f.rev = d.rev
+    f.born = d.born
+    f.lines = d.lines.len()
+    f.of = q
+}

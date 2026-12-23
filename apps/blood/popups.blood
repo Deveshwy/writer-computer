@@ -1,0 +1,22 @@
+/// What the editor's own popups share: a flat panel, and the note that something could not be done.
+namespace writer
+
+/// A flat panel over the page.
+fn panel_look(a: App) -> ui.Style {
+    ui.Style { overlay: true, blocks_input: true, bg: .Some(a.pal.panel), border: .Some(a.pal.border), border_w: 1.0, radius: CARD_R, clip_children: true }
+}
+
+fn inked(mut v: ui.View<Msg>, size: f32, face: u8, c: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: ui.Font.sized(size, face) })
+}
+
+/// Says something for a few seconds without asking for an answer.
+fn notice(a: App, mut v: ui.View<Msg>) {
+    v.row("nw", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: 10.0, top: BAR_H + 6.0, right: 10.0, bottom: 0.0 } }, |mut v| {
+        let st = v.style(ui.Style { blocks_input: false, ..panel_look(a) })
+        v.row("n", ui.Box { style: st, w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+            let s = inked(mut v, 13.0, ui.FACE_MEDIUM, a.pal.fg)
+            v.text("t", a.said, s)
+        })
+    })
+}

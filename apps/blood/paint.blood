@@ -1,0 +1,211 @@
+/// Draws the editor: text, marks, carets and selections, straight onto one node.
+namespace writer
+
+priv fn fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, c: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: c, radius })
+}
+
+priv fn put(mut v: ui.View<Msg>, t: str, x: f32, y: f32, w: f32, h: f32, size: f32, face: u8, c: ui.Color) {
+    let _ = v.paint_text(t, ui.PaintText { at: ui.Rect.new(x, y, w + size, h), color: c, font: ui.Font.sized(size, face) })
+}
+
+/// Text color of a run.
+priv fn run_color(p: Pal, r: Run, off: bool) -> ui.Color {
+    let s = r.style
+    if off || (s & S_OFF) != 0 { return p.faint }
+    if (s & (S_MARK | S_HANG)) != 0 { return p.faint }
+    if (s & S_CUT) != 0 { return p.faint }
+    if (s & S_DIM) != 0 { return p.dim }
+    if (s & (S_LINK | S_TAG)) != 0 { return p.link }
+    if (s & S_STRIKE) != 0 { return p.dim }
+    if r.ink != 0 && (s & (S_CODE | S_HILITE)) == 0 { return p.ink(r.ink) }
+    p.soft
+}
+
+priv fn is_table(e: Ed, k: u64) -> bool { if e.doc.lines[e.shown[k].line].lay is .Some(b) { b.view().table } else { false } }
+
+/// The grid of the table that line `at` of the view is in, or the box its source is edited in. The
+/// first line in view draws the frame, each line its own rules.
+priv fn table_box(mut v: ui.View<Msg>, e: Ed, p: Pal, at: u64, cx: f32, width: f32) {
+    let s = e.shown[at]
+    let .Some(b) = e.doc.lines[s.line].lay else { return }
+    let l: view Lay = b.view()
+    let grid = l.cells.len() > 1
+    let tw = if grid { l.cells[l.cells.len() - 1] + 1.0 } else { width }
+    let one: f32 = 1.0
+    if at == 0 || !is_table(e, at - 1) {
+        let end = at
+        while end + 1 < e.shown.len() && is_table(e, end + 1) { end += 1 }
+        let last = e.shown[end]
+        // Corners of a frame that goes on past the view stay out of it.
+        let top = if at == 0 && !l.head { s.y - 20.0 } else { s.y }
+        let low = last.y + e.doc.lines[last.line].h + (if end + 1 == e.shown.len() && last.line + 1 < e.doc.lines.len() { 20.0 } else { 0.0 })
+        if !grid {
+            fill(mut v, cx, top, tw, low - top, 6.0, p.code)
+            return
+        }
+        if l.head {
+            fill(mut v, cx, s.y, tw, l.h, R, p.hover)
+            fill(mut v, cx, s.y + l.h / 2.0, tw, l.h / 2.0, 0.0, p.hover)
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx, top, tw, low - top), fill: ui.Color.clear(), radius: R, border_w: one, border_color: p.border })
+    }
+    if !grid { return }
+    for k in 1..(l.cells.len() - 1) { fill(mut v, cx + round_px(l.cells[k]), s.y, one, l.h, 0.0, p.border) }
+    // The hidden `|---|` line is the rule under the heading.
+    if l.head { return }
+    let more = if at + 1 < e.shown.len() { is_table(e, at + 1) } else { s.line + 1 < e.doc.lines.len() }
+    if l.h <= 1.0 { fill(mut v, cx, s.y, tw, one, 0.0, p.border) } else if more { fill(mut v, cx, s.y + l.h - one, tw, one, 0.0, p.border) }
+}
+
+/// Everything in view, from the layouts `Ed.settle` prepared.
+pub fn paint_page(a: App, shift: f32, mut v: ui.View<Msg>) needs { ui.WindowHost } { paint_lines(a, shift, mut v, std.u64.MAX) }
+
+/// The page, or the one line `only` in a box of its own as wide as its code block.
+fn paint_lines(a: App, shift: f32, mut v: ui.View<Msg>, only: u64) needs { ui.WindowHost } {
+    let inside = only != std.u64.MAX
+    let e: view Ed = a.notes[a.cur].ed
+    let p = a.pal
+    let (width, left) = a.column()
+    let cx = left + shift
+    let size = a.cfg.size
+    let caret_line = e.head().line
+    for at in 0..e.shown.len() {
+        let s = e.shown[at]
+        let line: view Line = e.doc.lines[s.line]
+        let .Some(b) = line.lay else { continue }
+        let l: view Lay = b.view()
+        let t: view str = line.text
+        if inside && s.line != only { continue }
+        let y = s.y
+        if inside {
+            y = 0.0
+            cx = size - l.inset - s.slide
+        }
+        let k = l.block.kind
+        let off = e.focus != .Off && s.line != caret_line
+        // Backgrounds
+        for q in 0..l.block.quote.to_u64() { fill(mut v, cx + q.to_f32() * size * 1.25, y, 4.0, l.h, 0.0, if off { p.line } else { p.track }) }
+        if !inside && (k == .Fence || k == .Code || l.slab) {
+            let opens = (k == .Fence && line.state < FENCE) || (k == .Front && s.line == 0)
+            let shut = !opens && (k == .Fence || (k == .Front && t.starts_with("---")))
+            let x = cx + l.inset - size
+            let bw = width - (l.inset - size)
+            let bh = l.h - l.tail
+            let square_at = if opens { bh / 2.0 } else { 0.0 }
+            if opens || shut { fill(mut v, x, y, bw, bh, 6.0, p.code) }
+            fill(mut v, x, y + square_at, bw, if opens || shut { bh / 2.0 } else { bh }, 0.0, p.code)
+        }
+        if k == .Rule && !e.is_active(s.line) { fill(mut v, cx, y + (l.h / 2.0).to_u32().to_f32(), width, 1.0, 0.0, p.line) }
+        if l.table { table_box(mut v, e, p, at, cx, width) }
+        if !inside && is_boxed(l, s, width) { continue }
+        // Selections
+        let (sa, sb) = e.doc.sels_on(s.line, s.line)
+        for i in sa..sb {
+            let sel = e.doc.sels[i]
+            if sel.is_caret() { continue }
+            let lo = sel.lo()
+            let hi = sel.hi()
+            if s.line < lo.line || s.line > hi.line { continue }
+            let from = if s.line == lo.line { lo.col } else { 0 }
+            let to = if s.line == hi.line { hi.col } else { t.len() }
+            for r in 0..l.rows.len() {
+                let row = l.rows[r]
+                if row.b.to_u64() < from || row.a.to_u64() > to || (row.a.to_u64() == to && to > from && r > 0) { continue }
+                let x0 = x_at(e.look.host, t, l, r, std.num.max(from, row.a.to_u64()))
+                let x1 = x_at(e.look.host, t, l, r, std.num.min(to, row.b.to_u64()))
+                if s.line < hi.line && r + 1 == l.rows.len() { x1 += size * 0.4 }
+                if x1 > x0 { fill(mut v, cx + x0, y + row.y, x1 - x0, row.h, 0.0, p.sel) }
+            }
+        }
+        if a.find.open && !a.find.of.is_empty() {
+            for i in hit_from(a.find.hits, pos(s.line, 0))..a.find.hits.len() {
+                let h = a.find.hits[i]
+                if h.line != s.line { break }
+                let r = row_of(l, h.col)
+                let x0 = x_at(e.look.host, t, l, r, h.col)
+                let x1 = x_at(e.look.host, t, l, r, h.col + a.find.of.len())
+                if x1 > x0 { fill(mut v, cx + x0, y + l.rows[r].y + 2.0, x1 - x0, l.rows[r].h - 4.0, 2.0, p.hilite) }
+            }
+        }
+        // Text
+        let ri: u64 = 0
+        for q in 0..l.runs.len() {
+            let r = l.runs[q]
+            let x = cx + r.x
+            let ry = y + r.top
+            // Boxes behind words are as tall as each other, whatever the typeface on them.
+            while ri + 1 < l.rows.len() && q >= l.rows[ri].r1.to_u64() { ri += 1 }
+            let ct = round_px((if (r.style & S_CODE) != 0 && k != .Code { r.size / 0.9 } else { r.size }) * 1.3)
+            let cy = if l.sets.is_empty() && q < l.rows[ri].r1.to_u64() { y + l.rows[ri].y + ((l.rows[ri].h - ct) / 2.0) } else { ry + (r.tall - ct) / 2.0 }
+            if ry > e.view_h || ry + std.num.max(r.size * 2.0, r.tall) < 0.0 { continue }
+            if inside && (x > width || x + r.w < 0.0) { continue }
+            if (r.style & S_LIST) != 0 {
+                let ink = if off || (r.style & S_OFF) != 0 { p.faint } else { p.dim }
+                if k == .Bullet {
+                    let d = round_px(size * 0.3)
+                    fill(mut v, x + (r.w - d) / 2.0, y + l.rows[0].y + (l.rows[0].h - d) / 2.0, d, d, d / 2.0, ink)
+                    continue
+                }
+                if k == .Task {
+                    let d = round_px(size * 1.125)
+                    x += 1.0
+                    let by = y + (l.rows[0].y + (l.rows[0].h - d) / 2.0).to_u32().to_f32()
+                    if l.block.checked {
+                        fill(mut v, x, by, d, d, 5.0, if off || (r.style & S_OFF) != 0 { p.track } else { p.accent })
+                        put(mut v, "✓", x + d * 0.17, by, d, d, d * 0.72, ui.FACE_BOLD, if off || (r.style & S_OFF) != 0 { p.bg } else { ui.Color.from_rgb(0xFFFFFF, 1.0) })
+                    } else {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, by, d, d), fill: ui.Color.clear(), radius: 5.0, border_w: 1.5, border_color: if off { p.faint } else { p.dim } })
+                    }
+                    continue
+                }
+                put(mut v, t[r.a.to_u64()..r.b.to_u64()], x, ry, r.w, r.tall, r.size, r.face, ink)
+                continue
+            }
+            let c = run_color(p, r, off)
+            if k == .Task && l.block.checked && !off && (r.style & (S_MARK | S_OFF)) == 0 { c = p.dim }
+            if (r.style & S_CODE) != 0 && (r.style & S_MARK) == 0 { fill(mut v, x - 3.0, cy, r.w + 6.0, ct, 4.0, p.code) }
+            if (r.style & S_HILITE) != 0 { fill(mut v, x - 2.0, cy, r.w + 4.0, ct, 2.0, if off || (r.style & S_OFF) != 0 { p.hover } else { p.hilite }) }
+            if r.art != 0 {
+                let s: view Set = l.sets[(r.art - 1).to_u64()]
+                paint_set(mut v, e.kit.math, s, x, ry + s.asc, c)
+            } else { put(mut v, t[r.a.to_u64()..r.b.to_u64()], x, ry, r.w, r.tall, r.size, r.face, c) }
+            if (r.style & S_LINK) != 0 && (r.style & S_MARK) == 0 { fill(mut v, x, ry + round_px(r.tall * 0.95), r.w, 1.0, 0.0, c) }
+            if (r.style & S_PASSIVE) != 0 && (r.style & S_MARK) == 0 {
+                let dx: f32 = 0.0
+                while dx + 2.0 <= r.w { fill(mut v, x + dx, ry + round_px(r.tall * 0.95), 2.0, 2.0, 1.0, p.dim); dx += 4.0 }
+            }
+            if (r.style & (S_STRIKE | S_CUT)) != 0 && (r.style & S_MARK) == 0 { fill(mut v, x, ry + round_px(r.tall * 0.56), r.w, 1.0, 0.0, c) }
+        }
+        // Carets
+        if !a.typing_here || !a.focused { continue }
+        for i in sa..sb {
+            let sel = e.doc.sels[i]
+            if sel.head.line != s.line { continue }
+            let r = row_of(l, sel.head.col)
+            if r >= l.rows.len() { continue }
+            let row = l.rows[r]
+            let x = cx + x_at(e.look.host, t, l, r, sel.head.col)
+            if !e.compose.is_empty() {
+                let w = offsets(e.look.host, e.compose, size, e.look.faces.regular, [e.compose.len()])[0]
+                fill(mut v, x, y + row.y, w, row.h, 0.0, p.panel)
+                fill(mut v, x, y + row.y + row.h - 3.0, w, 1.5, 0.0, p.accent)
+                put(mut v, e.compose, x, y + row.y, w, row.h, size, e.look.faces.regular, p.soft)
+                continue
+            }
+            let ch = std.num.min(row.h, round_px(size * 1.4))
+            if k == .Heading { ch = row.h }
+            if a.caret_ink > 0.0 { fill(mut v, x - 1.0, y + row.y + (row.h - ch) / 2.0, 2.0, ch, 0.0, p.accent.with_alpha(a.caret_ink)) }
+        }
+    }
+    if inside { return }
+    // Scroll thumb, only around the time of scrolling
+    let (total, at) = e.extent()
+    if total > e.view_h * 1.2 && a.scroll_ink > 0.0 {
+        let from = BAR_H + 4.0
+        let track = e.view_h - from - 10.0
+        let th = std.num.max(track * e.view_h / total, 36.0)
+        let ty = from + (track - th) * std.num.clamp(at / (total - e.view_h), 0.0, 1.0)
+        fill(mut v, a.ed_w() - 9.0, ty, 6.0, th, 3.0, p.track.with_alpha(a.scroll_ink))
+    }
+}

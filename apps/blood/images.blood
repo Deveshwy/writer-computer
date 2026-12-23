@@ -1,0 +1,156 @@
+/// Pictures pasted or dropped into a note. They are kept in a folder beside it.
+namespace writer
+
+const IMAGE_MAX: u64 = 5 * 1024 * 1024
+const IMAGE_KINDS: [str; 9] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tiff", ".bmp", ".svg"]
+
+pub fn is_picture(path: str) -> bool {
+    let p = path.lower()
+    for e in IMAGE_KINDS { if p.ends_with(e) { return true } }
+    false
+}
+
+/// `path` as the address of a link: in angle brackets when it has spaces.
+pub fn address_of(path: str) -> str {
+    let odd = false
+    for i in 0..path.len() { if path.byte(i) <= ' ' || path.byte(i) == '<' || path.byte(i) == '>' || path.byte(i) == '(' || path.byte(i) == ')' { odd = true } }
+    if odd { "<${path.replace("<", "%3C").replace(">", "%3E")}>" } else { path.clone() }
+}
+
+/// Pastes the picture or picture files on the clipboard. False when it holds none.
+fn App.paste_picture(mut a: App) -> bool needs { ui.desktop.Host, std.sys.Fs, Native } {
+    let files = (try ui.desktop.Host.clipboard_read_files()).ok() ?? []
+    let any = false
+    for f in files { if is_picture(f) { any = true } }
+    if any {
+        a.put_files(files)
+        return true
+    }
+    let got = Native.clip_picture()
+    let kind = got >> 56
+    let size = got & 0xFF_FFFF_FFFF
+    if kind == 0 { return false }
+    if size > IMAGE_MAX {
+        a.tell("Images can be up to 5 MB")
+        return true
+    }
+    let data: Vec<u8> = std.Vec.filled(size, 0)
+    if Native.clip_take(mut data) == 1 { a.put_picture(data, if kind == 2 { "jpg" } else if kind == 3 { "webp" } else { "png" }, "image") }
+    true
+}
+
+/// Saves a picture beside the note and links to it at each caret.
+fn App.put_picture(mut a: App, data: [u8], ext: str, alt: str) needs { std.sys.Fs, Native } {
+    if a.store_picture(data, ext) is .Some(rel) { a.link_picture("![$alt](${address_of(rel)})") }
+}
+
+priv fn App.link_picture(mut a: App, link: str) {
+    let c = a.cur
+    a.notes[c].ed.now_ns = a.now
+    a.notes[c].ed.insert(link, 0)
+}
+
+/// Writes `data` to the note's folder of pictures. Returns its path from the note.
+priv fn App.store_picture(mut a: App, data: [u8], ext: str) -> Option<str> needs { std.sys.Fs, Native } {
+    if data.len > IMAGE_MAX {
+        a.tell("Images can be up to 5 MB")
+        return .None
+    }
+    let c = a.cur
+    if !a.has_file(c) { return .None }
+    let folder: str = "${title_of(a.notes[c].path)}-assets"
+    let dir: str = "${dir_name(a.notes[c].path)}/$folder"
+    let made = try std.sys.Fs.make_dir_all(dir)
+    let _ = made.ok()
+    let buf: Vec<u8> = std.Vec.filled(64, 0)
+    let at: i64 = 0
+    for _ in 0..20 {
+        let n = Native.stamp(mut buf)
+        let name: str = "${std.text.from_utf8_lossy(buf[0..n])}.$ext"
+        at = Native.save("$dir/$name", data, 1)
+        if at > 0 { return .Some("$folder/$name") }
+        if at != 0 - EEXIST { break }
+    }
+    a.warn("The image can’t be saved", 0 - at)
+    .None
+}
+
+/// Makes sure note `c` has a file, as pictures are linked from where it is.
+priv fn App.has_file(mut a: App, c: u64) -> bool needs { std.sys.Fs, Native } {
+    if !a.notes[c].path.is_empty() { return true }
+    let _ = a.save(c)
+    if !a.notes[c].path.is_empty() { return true }
+    let empty: Vec<u8> = []
+    let (p, at) = create_in(if a.tree.root.is_empty() { a.drafts() } else { a.tree.root.clone() }, "Untitled", empty)
+    if at <= 0 {
+        a.warn("The image can’t be saved", 0 - at)
+        return false
+    }
+    a.notes[c].path = p
+    a.notes[c].mtime = at
+    a.notes[c].file = file_of(a.notes[c].path)
+    true
+}
+
+/// Files dropped on the page or pasted: pictures go into the note, the rest is opened.
+fn App.put_files(mut a: App, files: Vec<str>) needs { std.sys.Fs, Native } {
+    let links: str = ""
+    for f in files {
+        if !is_picture(f) { continue }
+        let alt = base_name(f)
+        let dot = alt.len()
+        while dot > 0 && alt.byte(dot - 1) != '.' { dot -= 1 }
+        let name: view str = alt[..std.num.max(dot, 1) - 1]
+        let rel: Option<str> = .None
+        let home: str = if a.notes[a.cur].path.is_empty() { "" } else { "${dir_name(a.notes[a.cur].path)}/" }
+        if !home.is_empty() && f.starts_with(home) {
+            // Already beside the note, so it can stay where it is.
+            let s: view str = f[home.len()..]
+            rel = .Some(s.to_owned())
+        } else {
+            let raw = try std.sys.Fs.read(f)
+            if raw.ok() is .Some(data) {
+                let ext: view str = alt[dot..]
+                rel = a.store_picture(data, ext.to_owned().lower())
+            }
+        }
+        if rel is .Some(r) {
+            if !links.is_empty() { links.push("\n") }
+            links.push("![$name](${address_of(r)})")
+        }
+    }
+    if !links.is_empty() { a.link_picture(links) }
+}
+
+/// Files let go over the window: `X Y`, then a path on each line.
+fn App.dropped(mut a: App, what: str) needs { ui.WindowHost, std.sys.Fs, Native } {
+    let lines = what.split("\n")
+    let sp = std.bytes.find_byte(lines[0], 0, lines[0].len(), ' ')
+    if sp >= lines[0].len() { return }
+    let x = (std.num.parse_u64(lines[0][..sp]) ?? 0).to_f32()
+    let y = (std.num.parse_u64(lines[0][sp + 1..]) ?? 0).to_f32()
+    let pics: Vec<str> = []
+    let rest: Vec<str> = []
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        if is_picture(lines[i]) { pics.push(lines[i].clone()) } else { rest.push(lines[i].clone()) }
+    }
+    if !pics.is_empty() {
+        let c = a.cur
+        let (_, cx) = a.column()
+        let p = a.notes[c].ed.hit(x - (a.w - a.ed_w()) - cx, y)
+        a.notes[c].ed.doc.sels = [Sel.at(p)]
+        a.put_files(pics)
+        a.notes[c].ed.reveal()
+    }
+    for f in rest { if is_note(f) || Native.is_dir(f) == 1 { a.open_any(f) } }
+}
+
+/// Moves a note's pictures along when the note moves to another folder.
+fn App.carry_pictures(a: App, old: str, new: str) needs { Native } {
+    if old.is_empty() || dir_name(old) == dir_name(new) { return }
+    let folder: str = "${title_of(old)}-assets"
+    let from: str = "${dir_name(old)}/$folder"
+    let to: str = "${dir_name(new)}/$folder"
+    if Native.is_dir(from) == 1 && Native.mtime_ns(to) == 0 { let _ = Native.rename(from, to) }
+}

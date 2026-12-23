@@ -1,0 +1,199 @@
+/// Checks what edits keep up to date against the same thing worked out from nothing.
+namespace writer
+
+priv struct Dice { seed: u64 }
+
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.seed = (d.seed * 1103515245 + 12345) % 2147483648
+    (d.seed / 65536) % n
+}
+
+priv fn Dice.place(mut d: Dice, doc: Doc) -> Pos {
+    let l = d.roll(doc.lines.len())
+    doc.clamp(pos(l, d.roll(doc.lines[l].text.len() + 1)))
+}
+
+const CACHE_BITS: [str; 14] = ["a", "the", "\n", " ", "é", "```", "\n```js\nx\n```\n", "$$\n", "---", "| a | b |", "one two\nThe three\n\n", "- ", "> ", ""]
+
+/// Compares every derived field with a document made from the text alone.
+priv fn same_as_new(d: Doc) -> bool {
+    let n = Doc.from_text(d.to_text())
+    if n.lines.len() != d.lines.len() || n.words != d.words || n.chars != d.chars { return false }
+    for i in 0..n.lines.len() {
+        if n.lines[i].text != d.lines[i].text || n.lines[i].state != d.lines[i].state { return false }
+        if n.lines[i].words != d.lines[i].words || n.lines[i].chars != d.lines[i].chars { return false }
+    }
+    true
+}
+
+test "random edits, undone and redone" {
+    let dice = Dice { seed: 11 }
+    for run in 0..12 {
+        let d = Doc.from_text("# The\n\none the two\n```\nthe code\n```\n| a | b |\n|---|---|\n| the | c |\nlast")
+        d.born = run
+        let texts: Vec<str> = [d.to_text()]
+        let f = Find {}
+        f.q.set("the")
+        for k in 0..60 {
+            let was = d.to_text()
+            let rev = d.rev
+            let lines = d.lines.len()
+            let old = Doc.from_text(was)
+            d.begin(0, 0)
+            for _ in 0..(1 + dice.roll(3)) {
+                let a = dice.place(d)
+                let b = if dice.roll(2) == 0 { a } else { dice.place(d) }
+                let _ = d.edit(min_pos(a, b), max_pos(a, b), CACHE_BITS[dice.roll(CACHE_BITS.len())])
+            }
+            d.commit()
+            assert same_as_new(d)
+            // Lines said to be untouched are.
+            assert d.since(rev) != .None
+            let s = d.since(rev) ?? Kept { lo: 0, tail: 0 }
+            for i in 0..std.num.min(s.lo, d.lines.len()) { assert d.lines[i].text == old.lines[i].text && d.lines[i].state == old.lines[i].state }
+            for i in 1..=s.tail {
+                assert d.lines[d.lines.len() - i].text == old.lines[lines - i].text
+                assert d.lines[d.lines.len() - i].state == old.lines[lines - i].state
+            }
+            f.update(d)
+            assert f.hits == find_all(d, "the", false)
+            if d.to_text() != was { texts.push(d.to_text()) } else if d.undos.len() >= texts.len() { let _ = d.undos.try_pop() }
+            if k % 7 == 6 {
+                let n = texts.len()
+                let back = std.num.min(4, n - 1)
+                for i in 0..back {
+                    assert d.undo()
+                    assert d.to_text() == texts[n - 2 - i]
+                    assert same_as_new(d)
+                }
+                for i in 0..back {
+                    assert d.redo()
+                    assert d.to_text() == texts[n - back + i]
+                    assert same_as_new(d)
+                }
+                f.update(d)
+                assert f.hits == find_all(d, "the", false)
+            }
+        }
+    }
+}
+
+test "typing and erasing keep one edit" {
+    let d = Doc.from_text("ab")
+    d.sels = [Sel.at(pos(0, 1))]
+    let e = Ed { doc: move d }
+    for c in ["x", "é", "z"] { e.insert(c, K_TYPE) }
+    assert e.doc.to_text() == "axézb"
+    assert e.doc.undos.len() == 1 && e.doc.undos[0].edits.len() == 1
+    for _ in 0..3 {
+        let p = e.head()
+        e.doc.begin(K_ERASE, 0)
+        let to = e.doc.edit(pos(0, std.text.prev_grapheme(e.doc.lines[0].text, p.col)), p, "")
+        e.doc.sels = [Sel.at(to)]
+        e.doc.commit()
+    }
+    assert e.doc.to_text() == "ab"
+    assert e.doc.undos.len() == 2 && e.doc.undos[1].edits.len() == 1
+    assert e.doc.undo()
+    assert e.doc.to_text() == "axézb"
+    assert e.doc.undo()
+    assert e.doc.to_text() == "ab"
+    assert e.doc.redo() && e.doc.redo()
+    assert e.doc.to_text() == "ab"
+    assert e.doc.undo()
+    assert e.doc.to_text() == "axézb"
+}
+
+test "counts of a selection" {
+    let d = Doc.from_text("one two\nthree\n\nfour, five")
+    assert d.count_in(pos(0, 0), d.end()) == (5, 25)
+    assert d.count_in(pos(0, 0), d.end()).0 == d.words
+    assert d.count_in(pos(0, 4), pos(1, 2)) == (2, 6)
+    assert d.count_in(pos(3, 0), pos(3, 4)) == (1, 4)
+}
+
+test "find follows the query and the document" {
+    let d = Doc.from_text("aaab\nAab\nb\nab ab")
+    let f = Find {}
+    f.q.set("a")
+    f.update(d)
+    assert f.hits.len() == 7
+    f.q.set("aab")
+    f.update(d)
+    assert f.hits == [pos(0, 1), pos(1, 0)]
+    f.q.set("ab")
+    f.update(d)
+    assert f.hits == find_all(d, "ab", false)
+    assert hit_from(f.hits, pos(0, 0)) == 0
+    assert hit_from(f.hits, pos(1, 2)) == 2
+    assert hit_from(f.hits, pos(9, 0)) == f.hits.len()
+    // Another note with the same revision and query.
+    let other = Doc.from_text("ab")
+    other.born = 1
+    f.update(other)
+    assert f.hits == [pos(0, 0)]
+}
+
+test "many carets at once" {
+    let dice = Dice { seed: 5 }
+    for _ in 0..400 {
+        let d = Doc.from_text("one two\nthree\n\nfour five six\nseven")
+        for _ in 0..(1 + dice.roll(6)) {
+            let a = dice.place(d)
+            d.sels.push(Sel { anchor: a, head: if dice.roll(2) == 0 { a } else { dice.place(d) } })
+        }
+        merge_sels(mut d)
+        let ins = CACHE_BITS[dice.roll(CACHE_BITS.len())]
+        let slow = Doc.from_text(d.to_text())
+        slow.sels = d.sels.clone()
+        slow.begin(0, 0)
+        for k in 0..slow.sels.len() {
+            let s = slow.sels[k]
+            let p = slow.edit(s.lo(), s.hi(), ins)
+            slow.sels[k] = Sel.at(p)
+        }
+        slow.commit()
+        let was = d.to_text()
+        d.begin(0, 0)
+        d.edit_sels(ins)
+        d.commit()
+        assert d.to_text() == slow.to_text()
+        assert d.sels == slow.sels
+        assert same_as_new(d)
+        if d.to_text() != was { assert d.undo() && d.to_text() == was }
+    }
+    // Selections that touch.
+    let d = Doc.from_text("aabb")
+    d.sels = [Sel { anchor: pos(0, 0), head: pos(0, 2) }, Sel { anchor: pos(0, 2), head: pos(0, 4) }]
+    d.begin(0, 0)
+    d.edit_sels("x\ny")
+    d.commit()
+    assert d.to_text() == "x\nyx\ny"
+}
+
+test "selections near a line" {
+    let dice = Dice { seed: 3 }
+    for run in 0..60 {
+        let text: str = ""
+        for _ in 0..80 { text.push("some words here\n") }
+        let d = Doc.from_text(text)
+        d.sels = []
+        for _ in 0..70 {
+            let a = dice.place(d)
+            d.sels.push(Sel { anchor: a, head: d.clamp(pos(a.line + dice.roll(2) * dice.roll(4), dice.roll(9))) })
+        }
+        if run % 3 != 0 { merge_sels(mut d) }
+        d.apart = d.in_order()
+        assert d.apart || run % 3 == 0
+        // The mouse drags the last one anywhere.
+        if run % 3 == 2 { d.sels[d.sels.len() - 1].head = dice.place(d) }
+        for from in 0..d.lines.len() {
+            let to = std.num.min(from + dice.roll(5), d.lines.len() - 1)
+            let (a, b) = d.sels_on(from, to)
+            for i in 0..d.sels.len() {
+                let s = d.sels[i]
+                if s.hi().line >= from && s.lo().line <= to { assert i >= a && i < b }
+            }
+        }
+    }
+}

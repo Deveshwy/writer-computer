@@ -1,0 +1,559 @@
+/// Notes and files day to day: coming back to a note, naming new ones, moving, renaming, the sidebar.
+namespace writer
+
+priv fn files_app(dir: str) -> App needs { std.sys.Fs, Native } {
+    let a = app_in(dir)
+    a.host = 987654
+    a.ready = true
+    a.set_root(dir)
+    a
+}
+
+priv fn node_at(a: App, name: str) -> u64 {
+    for i in 0..a.tree.rows.len() { if a.tree.rows[i].name == name { return i } }
+    std.u64.MAX
+}
+
+/// The middle of a row.
+priv fn y_of(a: App, name: str) -> f32 { SIDE_TOP + (a.shelf.lead.len() + node_at(a, name)).to_f32() * ROW_H - a.tree.scroll + 10.0 }
+
+test "titles and names" {
+    check(title_in("# Hello\nx"), "Hello")
+    check(title_in("\n\n  # Hello  \n"), "Hello")
+    check(title_in("text\n# Hello"), "")
+    check(title_in("#Hello"), "")
+    check(title_in("---\ntags: a\ntitle: \"My day\"\n---\n# Other"), "My day")
+    check(title_in("---\r\ntitle:\r\n---\r\n\r\n# Other\r\n"), "Other")
+    check(title_in(""), "")
+    check(stem_in("# Shopping list ##"), "Shopping list")
+    check(stem_in("  a/b: c?  "), "a-b- c-")
+    check(stem_in("..hidden."), "hidden")
+    check(stem_in("#tag first"), "#tag first")
+    check(stem_in("# "), "Untitled")
+    check(stem_in("日本語のメモ"), "日本語のメモ")
+    let long = stem_in("word word word word word word word word word word word word word word word word word word word word word word word word")
+    assert long.len() <= 100 && long.ends_with("word")
+    let wide: str = ""
+    for _ in 0..300 { wide.push("語") }
+    assert stem_in(wide).len() < 210
+    check(clean_name(" .a/b:c "), "a-b-c")
+    check(clean_name("..."), "")
+    assert is_note("A.MD") && is_note("b.Txt") && !is_note(".md") && !is_note("c.png")
+    check(title_of("/x/A.MD"), "A")
+    check(moved_path("/a/b/c.md", "/a/b", "/z"), "/z/c.md")
+    check(moved_path("/a/bc.md", "/a/b", "/z"), "/a/bc.md")
+}
+
+test "places survive a launch" {
+    let all: Vec<Place> = [Place { path: "/a b/c.md", at: pos(12, 3), top: 9, off: -112.0 }, Place { path: "/d.md", at: pos(0, 0), top: 0, off: 40.0 }]
+    let back = places_in(places_text(all))
+    assert back.len() == 2
+    check(back[0].path, "/a b/c.md")
+    assert back[0].at == pos(12, 3) && back[0].top == 9 && back[0].off == -112.0 && back[1].off == 40.0
+    assert places_in("junk\n1 2 3 4\n1 2 3 4 relative\n\n").is_empty()
+    let c = Config { pins: ["/a b.md"], sort: 3, mixed: true, titles: false, recents: false, folded: 5, count: 12, latest: ["/x.md"] }
+    let d = Config.parse(c.dump())
+    assert d.pins == c.pins && d.sort == 3 && d.mixed && !d.titles && !d.recents && d.folded == 5 && d.count == 12 && d.latest == c.latest
+    assert Config.parse("").titles && Config.parse("").recents
+}
+
+test "going back to a note brings back the caret, the view and undo" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_back")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        let long: str = ""
+        for i in 0..400 { long.push("line $i\n\n") }
+        write_file("$dir/a.md", long)
+        write_file("$dir/b.md", "b")
+        let a = files_app(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        a.open_note("$dir/a.md", false)
+        a.update(.Jump(300), mut cmds)
+        a.update(.Text("X"), mut cmds)
+        let at = a.notes[0].ed.head()
+        let top = a.notes[0].ed.top
+        assert top > 200
+        a.open_note("$dir/b.md", false)
+        assert a.notes.len() == 1 && a.memory.parked.len() == 1
+        assert read_file("$dir/a.md").contains("Xline 150")
+        a.update(.Run("back"), mut cmds)
+        check(a.notes[0].path, "$dir/a.md")
+        assert a.notes[0].ed.head() == at && a.notes[0].ed.top == top
+        a.update(.Run("undo"), mut cmds)
+        check(text_of(a, 0), long)
+        // Forward again, and the undone text is what was saved.
+        a.update(.Run("fwd"), mut cmds)
+        check(a.notes[0].path, "$dir/b.md")
+        check(read_file("$dir/a.md"), long)
+        // Changed elsewhere meanwhile: the new text is read, the place stays.
+        write_file("$dir/a.md", "$long and more")
+        a.update(.Run("back"), mut cmds)
+        check(text_of(a, 0), "$long and more")
+        assert a.notes[0].ed.doc.undos.is_empty() && a.notes[0].ed.top > 200
+        // A closed tab comes back whole too.
+        a.update(.Text("Y"), mut cmds)
+        a.close_tab(0)
+        assert a.notes.len() == 1 && a.untouched(0)
+        a.open_note("$dir/a.md", false)
+        assert a.notes.len() == 1 && !a.notes[0].ed.doc.undos.is_empty()
+        // The next launch knows the place, and clamps it to a shorter file.
+        a.save_all()
+        let b = files_app(dir)
+        b.memory.places = places_in(read_file("$dir/support/places"))
+        b.open_note("$dir/a.md", false)
+        b.fit()
+        assert b.notes[0].ed.head().line == at.line && b.notes[0].ed.top > 200
+        write_file("$dir/a.md", "short")
+        let c = files_app(dir)
+        c.memory.places = places_in(read_file("$dir/support/places"))
+        c.open_note("$dir/a.md", false)
+        c.fit()
+        assert c.notes[0].ed.head() == pos(0, 5) && c.notes[0].ed.top == 0
+        // A note that is gone is passed over, not opened as an empty one.
+        c.open_note("$dir/b.md", false)
+        std.sys.Fs.remove("$dir/a.md")?
+        c.update(.Run("back"), mut cmds)
+        check(c.notes[0].path, "$dir/b.md")
+        assert !(std.sys.Fs.exists("$dir/a.md") ?? true)
+    }
+}
+
+test "notes put away are few" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native } {
+        let t = std.r#test.TempDir.with_prefix("writer_park")?
+        defer t.close_quiet()
+        let dir = t.path()
+        let a = app_in(dir)
+        for i in 0..130 {
+            write_file("$dir/$i.md", "n$i")
+            a.open_note("$dir/$i.md", false)
+        }
+        assert a.memory.parked.len() == 8 && a.memory.places.len() == 100 && a.notes.len() == 1
+        check(a.memory.places[99].path, "$dir/128.md")
+        // Unsaved text is never put away: a note in conflict stays open.
+        append(mut a, 0, "mine")
+        write_file("$dir/129.md", "theirs")
+        a.open_note("$dir/5.md", false)
+        assert a.notes.len() == 2 && text_of(a, 0) == "n129mine"
+    }
+}
+
+test "a new note is named by its first line" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_new")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        write_file("$dir/Plans.md", "taken")
+        let a = files_app(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        a.update(.Run("new"), mut cmds)
+        check(text_of(a, 0), "# ")
+        // Left alone it makes no file, and another one takes its place.
+        assert a.save(0) && a.finish() && a.notes[0].path.is_empty()
+        a.update(.Run("new"), mut cmds)
+        assert a.notes.len() == 1
+        check(names_in(dir), "Plans.md support")
+        // A pause halfway saves, and the name is finished with the line.
+        a.update(.Text("Pla"), mut cmds)
+        assert a.save(0)
+        check(a.notes[0].path, "$dir/Pla.md")
+        a.update(.Text("ns"), mut cmds)
+        assert a.save(0)
+        check(a.notes[0].path, "$dir/Pla.md")
+        a.update(.Key { key: .Enter, mods: ui.Mods {} }, mut cmds)
+        check(a.notes[0].path, "$dir/Plans 2.md")
+        a.update(.Text("body"), mut cmds)
+        assert a.save(0)
+        check(read_file("$dir/Plans 2.md"), "# Plans\nbody")
+        check(read_file("$dir/Plans.md"), "taken")
+        check(names_in(dir), "Plans 2.md Plans.md support")
+        // From then on the name is the user's: a new title leaves the file alone.
+        a.notes[0].ed.doc.sels = [Sel.at(pos(0, 7))]
+        a.update(.Text("!"), mut cmds)
+        a.update(.Key { key: .Down, mods: ui.Mods {} }, mut cmds)
+        assert a.save(0)
+        check(a.notes[0].path, "$dir/Plans 2.md")
+        // Without a heading the first line does it, also when the tab is just closed.
+        a.update(.Run("tab"), mut cmds)
+        check(text_of(a, 1), "")
+        a.update(.Text("Call mum / dad"), mut cmds)
+        a.close_tab(1)
+        check(read_file("$dir/Call mum - dad.md"), "Call mum / dad")
+        // In the folder it was asked for.
+        std.sys.Fs.make_dir_all("$dir/Sub")?
+        a.menu_path = "$dir/Sub"
+        a.run("new", mut cmds)
+        a.update(.Text("Deep"), mut cmds)
+        assert a.finish()
+        check(read_file("$dir/Sub/Deep.md"), "# Deep")
+        assert !a.notes[a.cur].auto
+        // Renamed by hand while still new: that name stays.
+        a.run("new", mut cmds)
+        a.update(.Text("One"), mut cmds)
+        assert a.save(a.cur)
+        assert a.rename_to("$dir/One.md", "Mine")
+        a.update(.Key { key: .Enter, mods: ui.Mods {} }, mut cmds)
+        check(a.notes[a.cur].path, "$dir/Mine.md")
+    }
+}
+
+test "renaming, and names that are taken" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_rename")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$dir/F/G")?
+        write_file("$dir/a.md", "a")
+        write_file("$dir/b.md", "b")
+        write_file("$dir/F/in.md", "in")
+        write_file("$dir/F/G/deep.md", "deep")
+        let a = files_app(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        a.tree.toggle(node_at(a, "F"))
+        a.tree.toggle(node_at(a, "G"))
+        a.open_note("$dir/F/G/deep.md", false)
+        a.open_note("$dir/F/in.md", true)
+        a.cfg.pins = ["$dir/F/in.md"]
+        append(mut a, 0, " unsaved")
+        // Taken: nothing moves and the prompt stays with what was typed.
+        a.show_palette(.Rename, "$dir/a.md", mut cmds)
+        a.palette.field.set("b")
+        a.update(.PalPick(std.u64.MAX), mut cmds)
+        assert a.palette.open && a.palette.mode == .Rename && a.palette.field.value == "b"
+        a.palette.field.set("x/y.md")
+        a.update(.PalPick(std.u64.MAX), mut cmds)
+        assert !a.palette.open
+        check(names_in(dir), "F b.md support x-y.md")
+        // Only the case.
+        assert a.rename_to("$dir/b.md", "B")
+        check(names_in(dir), "B.md F support x-y.md")
+        // A folder with open notes in it, one of them unsaved.
+        assert a.rename_to("$dir/F", "New.txt")
+        check(a.notes[0].path, "$dir/New.txt/G/deep.md")
+        check(a.notes[1].path, "$dir/New.txt/in.md")
+        check(a.cfg.pins[0], "$dir/New.txt/in.md")
+        assert node_at(a, "deep.md") != std.u64.MAX
+        assert a.save(0) && a.save(1)
+        check(read_file("$dir/New.txt/G/deep.md"), "deep unsaved")
+        assert !(std.sys.Fs.exists("$dir/F") ?? true)
+        // Folders.
+        assert !a.make_folder(dir, "New.txt") && !a.make_folder(dir, "x-y.md")
+        assert a.make_folder("$dir/New.txt", " .a:b ")
+        assert Native.is_dir("$dir/New.txt/a-b") == 1
+        assert a.make_folder(dir, "...")
+    }
+}
+
+test "moving with the pointer" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_move")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$dir/A/B")?
+        write_file("$dir/n.md", "n")
+        write_file("$dir/m.md", "m")
+        write_file("$dir/A/m.md", "other")
+        let a = files_app(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        a.open_note("$dir/n.md", false)
+        append(mut a, 0, " edited")
+        a.update(.Hover, mut cmds)
+        // A press and release is a click.
+        let r = node_at(a, "m.md")
+        a.update(.Carry { row: r, phase: 0, x: 40.0, y: y_of(a, "m.md") }, mut cmds)
+        a.update(.Carry { row: r, phase: 1, x: 42.0, y: y_of(a, "m.md") }, mut cmds)
+        a.update(.Carry { row: r, phase: 2, x: 42.0, y: y_of(a, "m.md") }, mut cmds)
+        check(a.notes[0].path, "$dir/m.md")
+        a.update(.Run("back"), mut cmds)
+        // Onto a folder.
+        r = node_at(a, "n.md")
+        a.update(.Carry { row: r, phase: 0, x: 40.0, y: y_of(a, "n.md") }, mut cmds)
+        a.update(.Carry { row: r, phase: 1, x: 40.0, y: y_of(a, "A") }, mut cmds)
+        assert a.shelf.carry.on
+        check(a.shelf.carry.into, "$dir/A")
+        a.update(.Carry { row: r, phase: 2, x: 40.0, y: y_of(a, "A") }, mut cmds)
+        check(a.notes[0].path, "$dir/A/n.md")
+        assert a.save(0)
+        check(read_file("$dir/A/n.md"), "n edited")
+        check(names_in(dir), "A m.md support")
+        assert node_at(a, "n.md") != std.u64.MAX
+        // A name already there stops it, and so do a folder's own insides.
+        assert !a.move_into("$dir/m.md", "$dir/A")
+        check(read_file("$dir/A/m.md"), "other")
+        assert !a.move_into("$dir/A", "$dir/A/B") && !a.move_into("$dir/A", "$dir/A") && !a.move_into("$dir/A/m.md", "$dir/A")
+        // Below the last row is the folder itself, and Escape gives up.
+        r = node_at(a, "n.md")
+        a.update(.Carry { row: r, phase: 0, x: 40.0, y: y_of(a, "n.md") }, mut cmds)
+        a.update(.Carry { row: r, phase: 1, x: 40.0, y: a.h - 60.0 }, mut cmds)
+        check(a.shelf.carry.into, dir)
+        a.update(.Run("escape"), mut cmds)
+        a.update(.Carry { row: r, phase: 2, x: 40.0, y: a.h - 60.0 }, mut cmds)
+        check(a.notes[0].path, "$dir/A/n.md")
+        assert a.move_into("$dir/A/B", dir)
+        assert Native.is_dir("$dir/B") == 1
+    }
+}
+
+test "pins, recents and order" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_side")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$dir/Z")?
+        for i in 1..12 { write_file("$dir/n$i.md", "# Title ${20 - i}") }
+        let a = files_app(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        a.update(.Hover, mut cmds)
+        assert a.shelf.lead.len() == 1 && a.shelf.lead[0].label == "Everything"
+        // By the titles inside, folders first; then by name and backwards.
+        check(a.tree.rows[2].label, "Title 9")
+        check(a.tree.rows[1].name, "Z")
+        a.update(.Run("titles"), mut cmds)
+        check(a.tree.rows[2].label, "n1")
+        a.update(.Run("sort1"), mut cmds)
+        check(a.tree.rows[2].label, "n11")
+        a.update(.Run("sortdirs"), mut cmds)
+        check(a.tree.rows[0].name, "Z")
+        a.update(.Run("sort0"), mut cmds)
+        check(a.tree.rows[12].name, "Z")
+        a.update(.Run("titles"), mut cmds)
+        // The scan's answer, as the event brings it.
+        let list: str = "$dir\n11"
+        for i in 1..12 { list.push("\n$dir/n$i.md") }
+        a.scanned(list)
+        a.update(.Hover, mut cmds)
+        assert a.shelf.lead.len() == 7
+        check(a.shelf.lead[1].label, "Title 19")
+        assert a.shelf.lead[5].kind == .More && a.shelf.lead[6].label == "Everything"
+        a.update(.Lead(5), mut cmds)
+        assert a.shelf.lead.len() == 11
+        a.menu_path = "$dir/n1.md"
+        a.update(.Run("pin"), mut cmds)
+        a.update(.Hover, mut cmds)
+        check(a.shelf.lead[0].label, "Pinned")
+        check(a.shelf.lead[1].path, "$dir/n1.md")
+        check(a.shelf.lead[3].path, "$dir/n2.md")
+        a.update(.Lead(1), mut cmds)
+        check(a.notes[0].path, "$dir/n1.md")
+        // The row follows the title as it is typed.
+        a.notes[0].ed.doc.sels = [Sel.at(a.notes[0].ed.doc.end())]
+        a.update(.Text("!"), mut cmds)
+        check(a.shelf.lead[1].label, "Title 19!")
+        check(note_title(a.notes[0]), "Title 19!")
+        // Closing Everything hides the tree.
+        let all = a.side_rows()
+        a.update(.Lead(a.shelf.lead.len() - 1), mut cmds)
+        assert a.side_rows() == all - a.tree.rows.len()
+        a.unveil("$dir/n5.md")
+        assert a.side_rows() == all
+        // Changed elsewhere.
+        write_file("$dir/n7.md", "# Later")
+        a.touched(["$dir/n7.md"])
+        a.update(.Hover, mut cmds)
+        check(a.shelf.lead[3].label, "Later")
+        // An answer for a folder that was left counts for nothing.
+        a.scanned("/elsewhere\n99\n/elsewhere/x.md")
+        assert a.cfg.count == 11
+        // One saved here moves up by itself.
+        a.close_folder()
+        a.update(.Hover, mut cmds)
+        assert a.side_rows() == 0 && a.shelf.lead.is_empty() && a.notes[0].path == "$dir/n1.md"
+    }
+}
+
+test "tabs, copies and the menu's target" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_tabs")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        for n in ["a", "b", "c"] { write_file("$dir/$n.md", n) }
+        let a = files_app(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        for n in ["a", "b", "c"] { a.open_note("$dir/$n.md", true) }
+        append(mut a, 0, " new")
+        // The copy holds what is on screen.
+        a.duplicate("$dir/a.md")
+        check(read_file("$dir/a copy.md"), "a new")
+        check(read_file("$dir/a.md"), "a")
+        a.duplicate("$dir/a.md")
+        check(a.notes[a.cur].path, "$dir/a copy 2.md")
+        // Tab menus act on the tab under the pointer, not the open one.
+        a.menu_tab = a.notes[1].key
+        a.menu_path = a.notes[1].path.clone()
+        a.run("closeothers", mut cmds)
+        assert a.notes.len() == 1
+        check(a.notes[0].path, "$dir/b.md")
+        check(read_file("$dir/a.md"), "a new")
+        a.run("closeall", mut cmds)
+        assert a.notes.len() == 1 && a.untouched(0)
+        // A note that cannot be saved keeps its tab.
+        a.open_note("$dir/a.md", false)
+        a.open_note("$dir/b.md", true)
+        append(mut a, 0, "mine")
+        write_file("$dir/a.md", "theirs")
+        a.run("closeall", mut cmds)
+        assert a.notes.len() == 1 && text_of(a, 0) == "a newmine" && read_file("$dir/a.md") == "theirs"
+        assert a.path_menu("$dir/a.md", false).contains("Pin\tpin") && a.tab_menu(0).contains("Copy Path")
+    }
+}
+
+test "search without a folder" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_search")?
+        defer t.close_quiet()
+        let dir = t.path()
+        write_file("$dir/one.md", "1")
+        write_file("$dir/two.md", "2")
+        let a = app_in(dir)
+        a.host = 987654
+        a.ready = true
+        let cmds = ui.Cmds.new<Msg>()
+        a.update(.Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } }, mut cmds)
+        assert a.palette.open && a.palette.items.len() == 2
+        a.update(.Run("escape"), mut cmds)
+        a.open_note("$dir/one.md", false)
+        a.open_note("$dir/two.md", false)
+        a.update(.Run("palette"), mut cmds)
+        check(a.palette.items[0].label, "two")
+        check(a.palette.items[1].label, "one")
+        a.palette.field.set("one")
+        a.fill_palette()
+        check(a.palette.items[0].tag, "$dir/one.md")
+        a.palette.field.set("typewr")
+        a.fill_palette()
+        check(a.palette.items[0].tag, "typewriter")
+        a.update(.PalPick(0), mut cmds)
+        assert a.cfg.typewriter
+        // Both ways back.
+        a.update(.Key { key: .Left, mods: ui.Mods { cmd: true, opt: true } }, mut cmds)
+        check(a.notes[0].path, "$dir/one.md")
+        a.update(.Key { key: .Right, mods: ui.Mods { cmd: true, ctrl: true } }, mut cmds)
+        check(a.notes[0].path, "$dir/two.md")
+        // Every command has a title, and none is listed twice.
+        for i in 0..COMMANDS.len() { for j in 0..i { assert COMMANDS[i].0 != COMMANDS[j].0 } }
+    }
+}
+
+test "the scan finds the notes changed last" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.with_prefix("writer_scan")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$dir/s/.git")?
+        std.sys.Fs.make_dir_all("$dir/node_modules")?
+        for p in ["s/a.md", "s/B.MD", "c.txt", "s/.git/x.md", "node_modules/y.md", ".h.md", "p.png"] { write_file("$dir/$p", p) }
+        let _ = tool(["/usr/bin/touch", "-t", "203001020304", "$dir/s/a.md"])
+        assert Native.scan(dir) == 1
+        let buf: Vec<u8> = std.Vec.filled(8192, 0)
+        let got: str = ""
+        for _ in 0..400 {
+            let n = Native.next_event(mut buf)
+            if n > 0 && buf[0] == 'n' && std.text.from_utf8_lossy(buf[1..n]).starts_with(dir) {
+                got = std.text.from_utf8_lossy(buf[1..n])
+                break
+            }
+            let _ = tool(["/bin/sleep", "0.01"])
+        }
+        assert got.starts_with("$dir\n3\n$dir/s/a.md\n") && got.contains("$dir/s/B.MD") && got.contains("$dir/c.txt")
+    }
+}
+
+priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, Native } {
+    a.update(move m, mut cmds)
+    cmds
+}
+
+test "the sidebar takes the pointer anywhere on a row" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_pointer")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$dir/A")?
+        write_file("$dir/A/in.md", "in")
+        write_file("$dir/m.md", "m")
+        write_file("$dir/z.md", "z")
+        let a = files_app(dir)
+        a.cfg.pins = ["$dir/z.md"]
+        let cmds = ui.Cmds.new<Msg>()
+        a.update(.Hover, mut cmds)
+        let w = ui.Scene.open<Msg>(1024, a.w, a.h)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(a, mut sh, text, |a, mut v| draw(a, mut v))
+        // Far right in the row, past the words; then on its icon.
+        let y = y_of(a, "A")
+        w.input_with(mut a, .Down { x: 200.0, y }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        w.input_with(mut a, .Up { x: 200.0, y }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        assert a.tree.rows[node_at(a, "A")].open && node_at(a, "in.md") != std.u64.MAX
+        let _ = w.step_with(a, mut sh, text, |a, mut v| draw(a, mut v))
+        w.input_with(mut a, .Down { x: 24.0, y: SIDE_TOP + ROW_H + 10.0 }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        w.input_with(mut a, .Up { x: 24.0, y: SIDE_TOP + ROW_H + 10.0 }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        check(a.notes[a.cur].path, "$dir/z.md")
+        let _ = w.step_with(a, mut sh, text, |a, mut v| draw(a, mut v))
+        // Dragged into the folder.
+        let from = y_of(a, "m.md")
+        w.input_with(mut a, .Down { x: 100.0, y: from }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        w.input_with(mut a, .Move { x: 100.0, y: from - 20.0 }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        assert a.shelf.carry.on
+        let _ = w.step_with(a, mut sh, text, |a, mut v| draw(a, mut v))
+        w.input_with(mut a, .Move { x: 100.0, y }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        w.input_with(mut a, .Up { x: 100.0, y }, |a, mut v| draw(a, mut v), |mut a, move m, move c| on_msg(mut a, move m, move c))
+        check(read_file("$dir/A/m.md"), "m")
+        check(names_in(dir), "A support z.md")
+        check(a.notes[a.cur].path, "$dir/z.md")
+    }
+}
+
+test "the places the keyboard goes to are where the view puts them" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_focus")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        write_file("$dir/a.md", "a")
+        let a = files_app(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        a.open_note("$dir/a.md", false)
+        let first = a.notes[a.cur].path.clone()
+        check(first, "$dir/a.md")
+        a.update(.Run("new"), mut cmds)
+        assert a.notes[a.cur].path.is_empty()
+        a.update(.Run("back"), mut cmds)
+        check(a.notes[a.cur].path, first)
+        assert a.notes.len() == 1
+        a.update(.Run("find"), mut cmds)
+        a.update(.Run("palette"), mut cmds)
+        let w = ui.Scene.open<Msg>(1024, a.w, a.h)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, |a, mut v| draw(a, mut v))
+        assert w.slab.v.decl.find(PAL_FIELD()) is .Some(_)
+        assert w.slab.v.decl.find(FIND_FIELD()) is .Some(_)
+        assert w.slab.v.decl.find(ED_NODE()) is .Some(_)
+    }
+}
+
+test "a new window asks for the keyboard until the page has it" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, Native, ui.WindowHost, ui.desktop.Host.Live } {
+        let t = std.r#test.TempDir.with_prefix("writer_grab")?
+        defer t.close_quiet()
+        let dir = std.sys.Fs.resolve(t.path())?
+        write_file("$dir/a.md", "a")
+        let a = files_app(dir)
+        a.open_note("$dir/a.md", false)
+        let cmds = ui.Cmds.new<Msg>()
+        a.focused = false
+        a.update(.Win { w: a.w, h: a.h, focused: true }, mut cmds)
+        assert cmds.pop() is .Some(_)
+        while cmds.pop() is .Some(_) {}
+        a.update(.Grab(0), mut cmds)
+        // Newest first: the next try, then the request itself.
+        assert cmds.pop() is .Some(.After { .. })
+        assert cmds.pop() is .Some(.Focus { .. })
+        while cmds.pop() is .Some(_) {}
+        a.update(.Focused(true), mut cmds)
+        while cmds.pop() is .Some(_) {}
+        a.update(.Grab(1), mut cmds)
+        assert cmds.pop() is .None
+    }
+}
